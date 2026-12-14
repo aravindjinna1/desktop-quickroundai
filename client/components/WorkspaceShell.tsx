@@ -8,9 +8,9 @@ import {
   DEFAULT_SCREENSHOT_PROMPT
 } from "@/shared/interview-helpers";
 import {
-  advanceWordReveal,
   assembleLiveTranscriptSegments,
   mergeTranscriptOverlap,
+  resolveStreamInterimText,
   type TranscriptSegment
 } from "@/shared/listen-transcript";
 import {
@@ -41,6 +41,9 @@ import {
   ListenError,
   type ListenAudioSource
 } from "../lib/audio-listen";
+import { browserSpeechClient } from "../lib/browser-speech";
+import { hasDesktopLocalSpeechBridge } from "../shared/listen-connection";
+import type { DesktopSpeechStatusSnapshot } from "../shared/types";
 import {
   captureDisplayFrameDataUrl,
   requestDisplayMediaWithoutFocusSwitch
@@ -142,6 +145,14 @@ export function WorkspaceShell() {
   const [bridgeReadyState, setBridgeReadyState] = useState<"idle" | "warming" | "ready" | "error">(
     "idle"
   );
+  const [speechStatus, setSpeechStatus] = useState<{
+    phase: "idle" | "loading" | "ready" | "error";
+    progressPercent: number;
+    engine: string | null;
+    model: string | null;
+    label: string | null;
+    error: string | null;
+  }>(() => browserSpeechClient.getStatus());
 
   const abortRef = useRef<AbortController | null>(null);
   const listenRef = useRef<AudioListenController | null>(null);
@@ -157,10 +168,8 @@ export function WorkspaceShell() {
   promptRef.current = prompt;
   const committedPromptRef = useRef("");
   const liveSegmentsRef = useRef<Map<number, TranscriptSegment>>(new Map());
-  const liveDisplayedDraftRef = useRef("");
   const liveTargetDraftRef = useRef("");
   const activeLiveSeqRef = useRef<number | null>(null);
-  const wordRevealTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const settingsRef = useRef(settings);
@@ -717,6 +726,42 @@ export function WorkspaceShell() {
     if (!isAuthenticated || !isWorkspacePage) return;
     void triggerWorkspacePrewarm(false);
 
+    let unsubscribeSpeech = () => {};
+    if (typeof window !== "undefined" && hasDesktopLocalSpeechBridge(window.aiBridgeDesktop)) {
+      const desktop = window.aiBridgeDesktop!;
+      const applyDesktopSnap = (snap: DesktopSpeechStatusSnapshot | null | undefined) => {
+        if (!snap) return;
+        setSpeechStatus({
+          phase: snap.phase || "idle",
+          progressPercent: typeof snap.progressPercent === "number" ? snap.progressPercent : 0,
+          engine: snap.engine || null,
+          model: snap.model || null,
+          label: snap.label || null,
+          error: snap.error || null
+        });
+      };
+      if (typeof desktop.onSpeechStatus === "function") {
+        unsubscribeSpeech = desktop.onSpeechStatus(applyDesktopSnap);
+      }
+      if (typeof desktop.getSpeechStatus === "function") {
+        void desktop
+          .getSpeechStatus()
+          .then((res) => applyDesktopSnap(res))
+          .catch(() => {});
+      }
+      if (typeof desktop.prewarmSpeech === "function") {
+        void desktop
+          .prewarmSpeech()
+          .then((res) => applyDesktopSnap(res))
+          .catch(() => {});
+      }
+    } else {
+      unsubscribeSpeech = browserSpeechClient.subscribe(setSpeechStatus);
+      if (browserSpeechClient.isSupported()) {
+        void browserSpeechClient.prewarm().catch(() => {});
+      }
+    }
+
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible" && bridgeReadyStateRef.current !== "ready") {
         void triggerWorkspacePrewarm(true);
@@ -724,6 +769,7 @@ export function WorkspaceShell() {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      unsubscribeSpeech();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (prewarmRetryTimerRef.current) {
         clearTimeout(prewarmRetryTimerRef.current);
@@ -731,13 +777,6 @@ export function WorkspaceShell() {
       }
     };
   }, [isAuthenticated, isWorkspacePage, triggerWorkspacePrewarm]);
-
-  const stopWordRevealTimer = useCallback(() => {
-    if (wordRevealTimerRef.current) {
-      clearInterval(wordRevealTimerRef.current);
-      wordRevealTimerRef.current = null;
-    }
-  }, []);
 
   const syncComposedPrompt = useCallback(() => {
     const composed = assembleLiveTranscriptSegments(
@@ -749,19 +788,14 @@ export function WorkspaceShell() {
     return composed;
   }, []);
 
-  const resetComposerText = useCallback(
-    (nextText = "") => {
-      stopWordRevealTimer();
-      committedPromptRef.current = nextText;
-      liveSegmentsRef.current.clear();
-      liveDisplayedDraftRef.current = "";
-      liveTargetDraftRef.current = "";
-      activeLiveSeqRef.current = null;
-      promptRef.current = nextText;
-      setPrompt(nextText);
-    },
-    [stopWordRevealTimer]
-  );
+  const resetComposerText = useCallback((nextText = "") => {
+    committedPromptRef.current = nextText;
+    liveSegmentsRef.current.clear();
+    liveTargetDraftRef.current = "";
+    activeLiveSeqRef.current = null;
+    promptRef.current = nextText;
+    setPrompt(nextText);
+  }, []);
 
   // Initialize AudioListenController once
   useEffect(() => {
@@ -769,17 +803,14 @@ export function WorkspaceShell() {
       onListeningChange: (listening) => {
         setIsListening(listening);
         if (listening) {
-          stopWordRevealTimer();
           committedPromptRef.current = promptRef.current.trim();
           liveSegmentsRef.current.clear();
-          liveDisplayedDraftRef.current = "";
           liveTargetDraftRef.current = "";
           activeLiveSeqRef.current = null;
           setInterimTranscript("");
           return;
         }
 
-        stopWordRevealTimer();
         if (activeLiveSeqRef.current !== null && liveTargetDraftRef.current) {
           const prevSlot = liveSegmentsRef.current.get(activeLiveSeqRef.current);
           if (!prevSlot?.finalized) {
@@ -796,7 +827,6 @@ export function WorkspaceShell() {
         );
         committedPromptRef.current = frozen;
         liveSegmentsRef.current.clear();
-        liveDisplayedDraftRef.current = "";
         liveTargetDraftRef.current = "";
         activeLiveSeqRef.current = null;
         promptRef.current = frozen;
@@ -805,10 +835,8 @@ export function WorkspaceShell() {
       },
       onAudioSourceChange: (source) => setListenSource(source),
       onStatus: (text, tone = "info") => setStatusBanner({ text, tone }),
-      onInterimTranscript: (text, seq) => {
+      onInterimTranscript: (text, seq, isPartialStream) => {
         if (!text) {
-          stopWordRevealTimer();
-          liveDisplayedDraftRef.current = "";
           liveTargetDraftRef.current = "";
           setInterimTranscript("");
           return;
@@ -820,7 +848,6 @@ export function WorkspaceShell() {
         }
 
         if (activeLiveSeqRef.current !== null && slotSeq > activeLiveSeqRef.current) {
-          stopWordRevealTimer();
           const prevSeq = activeLiveSeqRef.current;
           const prevSlot = liveSegmentsRef.current.get(prevSeq);
           const prevFull = liveTargetDraftRef.current || prevSlot?.text || "";
@@ -831,53 +858,31 @@ export function WorkspaceShell() {
               finalized: false
             });
           }
-          liveDisplayedDraftRef.current = "";
         }
         activeLiveSeqRef.current = slotSeq;
 
-        setInterimTranscript(text);
-        liveTargetDraftRef.current = text;
-        const firstStep = advanceWordReveal(liveDisplayedDraftRef.current, text);
-        liveDisplayedDraftRef.current = firstStep;
+        const stableText = resolveStreamInterimText(
+          existingSlot?.text || "",
+          text,
+          Boolean(isPartialStream)
+        );
+        if (stableText === existingSlot?.text && liveTargetDraftRef.current === stableText) {
+          return;
+        }
+
+        setInterimTranscript(stableText);
+        liveTargetDraftRef.current = stableText;
         liveSegmentsRef.current.set(slotSeq, {
           seq: slotSeq,
-          text: firstStep,
+          text: stableText,
           finalized: false
         });
         syncComposedPrompt();
-
-        if (firstStep !== text && !wordRevealTimerRef.current) {
-          wordRevealTimerRef.current = setInterval(() => {
-            const target = liveTargetDraftRef.current;
-            const current = liveDisplayedDraftRef.current;
-            const currentSeq = activeLiveSeqRef.current;
-            if (!target || current === target || currentSeq === null) {
-              stopWordRevealTimer();
-              return;
-            }
-            const next = advanceWordReveal(current, target);
-            liveDisplayedDraftRef.current = next;
-            const slot = liveSegmentsRef.current.get(currentSeq);
-            if (!slot?.finalized) {
-              liveSegmentsRef.current.set(currentSeq, {
-                seq: currentSeq,
-                text: next,
-                finalized: false
-              });
-              syncComposedPrompt();
-            }
-            if (next === target) {
-              stopWordRevealTimer();
-            }
-          }, 26);
-        }
       },
       onFinalTranscript: (text, _engineLabel, seq) => {
         setHasRingAudio(true);
         if (typeof seq === "number" && controller.isListening()) {
           if (activeLiveSeqRef.current === seq) {
-            stopWordRevealTimer();
-            liveDisplayedDraftRef.current = "";
             liveTargetDraftRef.current = "";
             setInterimTranscript("");
           }
@@ -891,15 +896,12 @@ export function WorkspaceShell() {
         }
 
         // Last 30s replay or post-stop commit
-        stopWordRevealTimer();
         committedPromptRef.current = mergeTranscriptOverlap(committedPromptRef.current, text);
-        liveDisplayedDraftRef.current = "";
         liveTargetDraftRef.current = "";
         setInterimTranscript("");
         syncComposedPrompt();
       },
       onAutoSendTrigger: () => {
-        stopWordRevealTimer();
         if (activeLiveSeqRef.current !== null && liveTargetDraftRef.current) {
           const curSeq = activeLiveSeqRef.current;
           liveSegmentsRef.current.set(curSeq, {
@@ -907,7 +909,6 @@ export function WorkspaceShell() {
             text: liveTargetDraftRef.current,
             finalized: true
           });
-          liveDisplayedDraftRef.current = "";
           liveTargetDraftRef.current = "";
         }
         const assembled = syncComposedPrompt();
@@ -925,11 +926,10 @@ export function WorkspaceShell() {
     });
     listenRef.current = controller;
     return () => {
-      stopWordRevealTimer();
       controller.destroy();
       listenRef.current = null;
     };
-  }, [stopWordRevealTimer, syncComposedPrompt]);
+  }, [syncComposedPrompt]);
 
   useEffect(() => {
     listenRef.current?.setAutoSendEnabled(Boolean(settings.autoSendOnSilence));
@@ -1933,6 +1933,8 @@ export function WorkspaceShell() {
     <div
       data-timer-running={timerSessionStarted && !workspaceLocked ? "true" : "false"}
       data-bridge-ready={bridgeReadyState}
+      data-speech-phase={speechStatus.phase}
+      data-speech-engine={speechStatus.engine || "none"}
       style={
         {
           "--ws-canvas-alpha": String(canvasAlpha),

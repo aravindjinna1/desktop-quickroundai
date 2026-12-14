@@ -24,10 +24,21 @@ import {
   safeStorageSet,
   storeAuthToken
 } from "../lib/api-client";
-import { apiUrl } from "../lib/backend-url";
+import {
+  type BackendPreferenceMode,
+  apiUrl,
+  fetchWithBackendResilience,
+  getActiveFailoverBackendBase,
+  getFallbackBackendUrl,
+  getStoredBackendPreference,
+  isCombinedSelfHostedLocation,
+  setActiveFailoverBackendBase,
+  setStoredBackendPreference
+} from "../lib/backend-url";
 import {
   formatFirebaseGoogleError,
   preloadFirebaseGoogleAuth,
+  resetFirebaseConfigCache,
   signInWithGooglePopup
 } from "../lib/firebase-client";
 import { BrandLogo } from "./BrandLogo";
@@ -89,6 +100,11 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
   const [tokenValidState, setTokenValidState] = useState<"checking" | "valid" | "invalid">(
     resolvedInitialMode === "reset" ? (initialToken ? "checking" : "invalid") : "valid"
   );
+  const [backendPref, setBackendPref] = useState<BackendPreferenceMode>("auto");
+  const [isSelfHostedHost, setIsSelfHostedHost] = useState<boolean>(false);
+  const [serverConnState, setServerConnState] = useState<
+    "checking" | "online" | "fallback" | "waking"
+  >("checking");
 
   // Uncontrolled input refs preserve text typed even before hydration completes
   const loginEmailRef = useRef<HTMLInputElement | null>(null);
@@ -109,8 +125,44 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     });
   }, []);
 
-  // Load saved remember-me preference once on mount without overwriting user-typed input
+  const probeBackendHealth = useCallback(async () => {
+    setServerConnState("checking");
+    try {
+      const res = await fetchWithBackendResilience(
+        "/api/health",
+        { method: "GET", cache: "no-store" },
+        { primaryRetryDelaysMs: [1500], attemptTimeoutMs: 7000 }
+      );
+      if (res.ok) {
+        setServerConnState(getActiveFailoverBackendBase() !== null ? "fallback" : "online");
+      } else {
+        setServerConnState("waking");
+      }
+    } catch {
+      setServerConnState("waking");
+    }
+  }, []);
+
+  const handleBackendPreferenceChange = useCallback(
+    (nextPref: BackendPreferenceMode) => {
+      setBackendPref(nextPref);
+      setStoredBackendPreference(nextPref);
+      setActiveFailoverBackendBase(null);
+      resetFirebaseConfigCache();
+      setStatusMsg(null);
+      void preloadFirebaseGoogleAuth().then((enabled) => {
+        setGoogleAuthAvailable(enabled);
+      });
+      void probeBackendHealth();
+    },
+    [probeBackendHealth]
+  );
+
+  // Load saved remember-me & server preference once on mount, and pre-wake backend quietly
   useEffect(() => {
+    setBackendPref(getStoredBackendPreference());
+    setIsSelfHostedHost(isCombinedSelfHostedLocation());
+
     const savedEmail = safeStorageGet("local", REMEMBER_EMAIL_KEY);
     const savedRememberFlag = safeStorageGet("local", REMEMBER_FLAG_KEY);
     if (savedRememberFlag === "false") {
@@ -124,10 +176,11 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
         forgotEmailRef.current.value = savedEmail;
       }
     }
+    void probeBackendHealth();
     preloadFirebaseGoogleAuth().then((enabled) => {
       setGoogleAuthAvailable(enabled);
     });
-  }, []);
+  }, [probeBackendHealth]);
 
   // Sync if server props change (e.g. client Link navigation to /auth?mode=...)
   useEffect(() => {
@@ -166,7 +219,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     }
     let active = true;
     setTokenValidState("checking");
-    fetch(apiUrl(`/api/auth/verify-reset-token?token=${encodeURIComponent(tok)}`))
+    fetchWithBackendResilience(`/api/auth/verify-reset-token?token=${encodeURIComponent(tok)}`)
       .then((res) => res.json())
       .then((data: { valid?: boolean; error?: string }) => {
         if (!active) return;
@@ -271,18 +324,14 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     router.replace("/workspace");
   }
 
-  async function fetchAuthWithRetry(url: string, init: RequestInit): Promise<Response> {
-    try {
-      const res = await fetch(url, init);
-      if (res.status >= 502 && res.status <= 504) {
-        await new Promise((r) => setTimeout(r, 1200));
-        return await fetch(url, init);
+  async function fetchAuthWithRetry(path: string, init: RequestInit): Promise<Response> {
+    return fetchWithBackendResilience(path, init, {
+      primaryRetryDelaysMs: [1800, 3200, 5000, 6000],
+      attemptTimeoutMs: 12000,
+      onStatus: (msg) => {
+        setStatusMsg({ type: "info", text: msg });
       }
-      return res;
-    } catch {
-      await new Promise((r) => setTimeout(r, 1200));
-      return await fetch(url, init);
-    }
+    });
   }
 
   async function handleGoogleAuth() {
@@ -291,9 +340,11 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setStatusMsg(null);
     setIsGoogleSubmitting(true);
 
+    let popupSucceeded = false;
     try {
       const { idToken, email } = await signInWithGooglePopup();
-      const res = await fetchAuthWithRetry(apiUrl("/api/auth/google"), {
+      popupSucceeded = true;
+      const res = await fetchAuthWithRetry("/api/auth/google", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -310,9 +361,18 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
         applyServerErrors(data, "Google authentication failed.");
         return;
       }
+      setServerConnState(getActiveFailoverBackendBase() !== null ? "fallback" : "online");
       completeAuthRedirect(data.token, data.user, data.user?.email || email);
     } catch (err) {
-      setStatusMsg({ type: "error", text: formatFirebaseGoogleError(err) });
+      if (popupSucceeded) {
+        setServerConnState("waking");
+        setStatusMsg({
+          type: "error",
+          text: "Unable to reach the server right now (it may be waking up or restarting). Please wait a few seconds or switch the server option below."
+        });
+      } else {
+        setStatusMsg({ type: "error", text: formatFirebaseGoogleError(err) });
+      }
     } finally {
       setIsGoogleSubmitting(false);
     }
@@ -344,7 +404,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setIsSubmitting(true);
 
     try {
-      const res = await fetchAuthWithRetry(apiUrl("/api/auth/login"), {
+      const res = await fetchAuthWithRetry("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -361,11 +421,13 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
         applyServerErrors(data, "Sign in failed.");
         return;
       }
+      setServerConnState(getActiveFailoverBackendBase() !== null ? "fallback" : "online");
       completeAuthRedirect(data.token, data.user, email);
     } catch {
+      setServerConnState("waking");
       setStatusMsg({
         type: "error",
-        text: "Unable to reach the server right now (it may be waking up or restarting). Please wait a few seconds and try again."
+        text: "Unable to reach the server right now (it may be waking up or restarting). Try switching the Server option below or retry in a few seconds."
       });
     } finally {
       setIsSubmitting(false);
@@ -406,7 +468,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setIsSubmitting(true);
 
     try {
-      const res = await fetchAuthWithRetry(apiUrl("/api/auth/register"), {
+      const res = await fetchAuthWithRetry("/api/auth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
@@ -423,11 +485,13 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
         applyServerErrors(data, "Registration failed.");
         return;
       }
+      setServerConnState(getActiveFailoverBackendBase() !== null ? "fallback" : "online");
       completeAuthRedirect(data.token, data.user, email);
     } catch {
+      setServerConnState("waking");
       setStatusMsg({
         type: "error",
-        text: "Unable to reach the server right now (it may be waking up or restarting). Please wait a few seconds and try again."
+        text: "Unable to reach the server right now (it may be waking up or restarting). Try switching the Server option below or retry in a few seconds."
       });
     } finally {
       setIsSubmitting(false);
@@ -450,7 +514,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setIsSubmitting(true);
 
     try {
-      const res = await fetch(apiUrl("/api/auth/forgot-password"), {
+      const res = await fetchAuthWithRetry("/api/auth/forgot-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email })
@@ -549,7 +613,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setIsSubmitting(true);
 
     try {
-      const res = await fetch(apiUrl("/api/auth/reset-password"), {
+      const res = await fetchAuthWithRetry("/api/auth/reset-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token, password, confirmPassword })
@@ -1382,6 +1446,61 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
                   </a>
                 </form>
               )}
+
+              <div className="mt-5 pt-4 border-t border-[#e2e8f0] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11px] text-[#64748b] min-w-0">
+                <label
+                  htmlFor="auth-backend-select"
+                  className="font-medium text-[#475569] flex items-center gap-1.5 shrink-0"
+                >
+                  <span>Server:</span>
+                  <span
+                    data-testid="auth-server-status"
+                    className={
+                      serverConnState === "online"
+                        ? "text-[#059669] font-semibold"
+                        : serverConnState === "fallback"
+                          ? "text-[#6d28d9] font-semibold"
+                          : serverConnState === "waking"
+                            ? "text-[#d97706] font-semibold"
+                            : "text-[#64748b]"
+                    }
+                  >
+                    {serverConnState === "online"
+                      ? "Connected"
+                      : serverConnState === "fallback"
+                        ? "Fallback active"
+                        : serverConnState === "waking"
+                          ? "Waking / retrying"
+                          : "Checking..."}
+                  </span>
+                </label>
+                <select
+                  id="auth-backend-select"
+                  data-testid="auth-backend-select"
+                  aria-label="Backend server option"
+                  value={backendPref}
+                  onChange={(e) =>
+                    handleBackendPreferenceChange(e.target.value as BackendPreferenceMode)
+                  }
+                  className="w-full sm:w-auto sm:max-w-[220px] min-w-0 truncate rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-2.5 py-1 text-[11px] font-medium text-[#334155] focus:outline-none focus:border-[#7c3aed] cursor-pointer"
+                >
+                  <option value="auto">Auto (Primary + Fallback)</option>
+                  <option value="render">Render (quickroundai.onrender.com)</option>
+                  <option value="fallback">
+                    {(() => {
+                      try {
+                        const h = new URL(getFallbackBackendUrl()).host;
+                        return h.length > 26
+                          ? `Fallback (${h.slice(0, 12)}...${h.slice(-10)})`
+                          : `Fallback (${h})`;
+                      } catch {
+                        return "Fallback Server";
+                      }
+                    })()}
+                  </option>
+                  {isSelfHostedHost && <option value="local">Local / Same-Origin (/api)</option>}
+                </select>
+              </div>
             </div>
           </section>
         </div>

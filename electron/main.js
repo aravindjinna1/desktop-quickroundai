@@ -26,6 +26,18 @@ try {
 } catch {}
 const { extractTextFromImageBuffer, terminateOcrWorker } = require("./ocr-service");
 const {
+  configureDesktopSpeechPaths,
+  getDesktopSpeechStatus,
+  subscribeDesktopSpeechStatus,
+  warmUpDesktopSpeech,
+  startSpeechSession,
+  pushSpeechPcm,
+  endSpeechUtterance,
+  stopSpeechSession,
+  transcribeSpeechPcm,
+  disposeDesktopSpeech
+} = require("./speech-service");
+const {
   DEFAULT_WORKSPACE_OPACITY,
   isWorkspaceRoute,
   clampWorkspaceOpacity,
@@ -1636,8 +1648,49 @@ ipcMain.handle("ai-bridge:get-listen-capabilities", () => ({
   ok: true,
   isElectron: true,
   autoAllowSystemAudio: true,
+  localSpeechAvailable: true,
   platform: process.platform
 }));
+
+ipcMain.handle("ai-bridge:speech-get-status", () => ({
+  ok: true,
+  ...getDesktopSpeechStatus()
+}));
+
+ipcMain.handle("ai-bridge:speech-prewarm", async () => {
+  const status = await warmUpDesktopSpeech();
+  return { ok: status.phase !== "error", ...status };
+});
+
+ipcMain.handle("ai-bridge:speech-start-session", async (event, options) => {
+  const sender = event.sender;
+  return startSpeechSession({
+    ...(options && typeof options === "object" ? options : {}),
+    emitEvent: (payload) => {
+      try {
+        if (!sender.isDestroyed()) {
+          sender.send("ai-bridge:speech-event", payload);
+        }
+      } catch {}
+    }
+  });
+});
+
+ipcMain.handle("ai-bridge:speech-push-pcm", (_event, sessionId, pcmInt16Data) =>
+  pushSpeechPcm(sessionId, pcmInt16Data)
+);
+
+ipcMain.handle("ai-bridge:speech-end-utterance", (_event, sessionId, rolling) =>
+  endSpeechUtterance(sessionId, Boolean(rolling))
+);
+
+ipcMain.handle("ai-bridge:speech-stop-session", (_event, sessionId) =>
+  stopSpeechSession(sessionId)
+);
+
+ipcMain.handle("ai-bridge:speech-transcribe-pcm", (_event, pcmInt16Data) =>
+  transcribeSpeechPcm(pcmInt16Data)
+);
 
 ipcMain.handle("ai-bridge:get-app-info", () => ({
   ok: true,
@@ -1805,6 +1858,18 @@ if (!singleInstanceLock) {
         }
       });
     }
+    configureDesktopSpeechPaths({
+      appUserDataPath: app.getPath("userData"),
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath()
+    });
+    subscribeDesktopSpeechStatus((status) => {
+      if (mainWin && !mainWin.isDestroyed() && !isShowingOfflineScreen) {
+        try {
+          mainWin.webContents.send("ai-bridge:speech-status", status);
+        } catch {}
+      }
+    });
     try {
       if (!runtimeConfig.useRemoteFrontend) {
         await ensureServerRunning();
@@ -1818,6 +1883,7 @@ if (!singleInstanceLock) {
       app.quit();
       return;
     }
+    void warmUpDesktopSpeech().catch(() => {});
     registerDesktopShortcuts();
     initializeDesktopUpdater({
       runtimeConfig,
@@ -1856,6 +1922,7 @@ app.on("will-quit", async () => {
   globalShortcut.unregisterAll();
   disposeDesktopUpdater();
   disposeRemoteFrontendMonitor();
+  await disposeDesktopSpeech();
   await terminateOcrWorker();
   if (serverProcess) {
     serverProcess.kill();

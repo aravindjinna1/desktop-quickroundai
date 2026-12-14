@@ -115,7 +115,9 @@ describe("desktop remote configuration & security boundaries", () => {
     const csp = desktopConfig.buildDesktopContentSecurityPolicy(prodCfg);
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("base-uri 'self'");
-    expect(csp).not.toContain("unsafe-eval");
+    expect(csp).not.toContain("'unsafe-eval'");
+    expect(csp).toContain("'wasm-unsafe-eval'");
+    expect(csp).toContain("https://huggingface.co");
     expect(csp).toContain("https://asleai-3.vercel.app");
     expect(csp).toContain("wss://asleai-3.vercel.app");
     expect(csp).toContain("https://quickroundai.onrender.com");

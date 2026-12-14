@@ -221,11 +221,11 @@ function buildDesktopContentSecurityPolicy(runtimeConfig) {
 
   const directives = [
     `default-src 'self' ${appOrigins}`,
-    `script-src 'self' 'unsafe-inline' ${appOrigins} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com`,
+    `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: ${appOrigins} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com`,
     `style-src 'self' 'unsafe-inline' ${appOrigins} https://fonts.googleapis.com`,
     `img-src 'self' data: blob: https: ${appOrigins}`,
     `font-src 'self' data: https://fonts.gstatic.com ${appOrigins}`,
-    `connect-src 'self' ${connectHttpList} ${wsOrigins} https://apis.google.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseapp.com https://*.web.app https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com`,
+    `connect-src 'self' ${connectHttpList} ${wsOrigins} https://huggingface.co https://*.hf.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://cdn-lfs-eu-1.huggingface.co https://hf-mirror.com https://cdn.jsdelivr.net https://apis.google.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseapp.com https://*.web.app https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com`,
     `frame-src 'self' ${appOrigins} https://accounts.google.com https://*.firebaseapp.com https://*.web.app https://api.razorpay.com https://checkout.razorpay.com`,
     `media-src 'self' blob: mediastream: ${appOrigins}`,
     `worker-src 'self' blob: ${appOrigins}`,

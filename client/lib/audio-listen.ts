@@ -3,6 +3,7 @@
 import { cleanInterviewTranscript } from "@/shared/interview-helpers";
 import {
   getWsReconnectDelayMs,
+  hasDesktopLocalSpeechBridge,
   hasLiveMediaTrack,
   isJwtExpiredOrExpiringSoon
 } from "@/shared/listen-connection";
@@ -10,6 +11,11 @@ import { StreamingBoxDownsampler } from "@/shared/listen-transcript";
 import type { ListenWsServerMessage, LocalSpeechEngineId } from "@/shared/types";
 import { authFetch, fetchAuthMe, getAuthToken } from "./api-client";
 import { wsUrl as resolveBackendWsUrl } from "./backend-url";
+import { browserSpeechClient } from "./browser-speech";
+import {
+  findQuietSplitOffset,
+  shouldPromoteBrowserInterimToFinal
+} from "./browser-speech-helpers";
 import { requestDisplayMediaWithoutFocusSwitch } from "./display-capture";
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -18,11 +24,23 @@ const RING_BUFFER_SAMPLES = TARGET_SAMPLE_RATE * RING_BUFFER_SECONDS;
 const SYSTEM_SPEECH_RMS_THRESHOLD = 0.0022;
 const MIC_SPEECH_RMS_THRESHOLD = 0.0032;
 const SPEECH_CONTINUE_FACTOR = 0.65;
-const SILENCE_FLUSH_MS = 560;
+const SILENCE_FLUSH_MS = 380;
+const CLAUSE_PAUSE_FLUSH_MS = 280;
+const CLAUSE_MIN_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 3.2);
 const MAX_LOCAL_UTTERANCE_MS = 7500;
+const BROWSER_MAX_UTTERANCE_MS = 10000;
+const ROLLING_OVERLAP_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.9);
+const BROWSER_ROLLING_OVERLAP_MS = 2000;
+const BROWSER_ROLLING_OVERLAP_SAMPLES = Math.round(
+  (TARGET_SAMPLE_RATE * BROWSER_ROLLING_OVERLAP_MS) / 1000
+);
+const BROWSER_QUIET_SPLIT_SEARCH_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.6);
+const BROWSER_FIRST_INTERIM_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.3);
+const BROWSER_INTERIM_STEP_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.34);
 const AUTO_SEND_SILENCE_MS = 1600;
 const MAX_WS_RECONNECT_ATTEMPTS = 3;
 const STOP_FLUSH_WAIT_MS = 1100;
+const BROWSER_STOP_FLUSH_WAIT_MS = 1200;
 
 export type ListenAudioSource = "system" | "mic";
 export type ListenStatusTone = "info" | "success" | "warn" | "error";
@@ -46,7 +64,7 @@ export interface ListenCallbacks {
   onListeningChange: (listening: boolean) => void;
   onAudioSourceChange?: (source: ListenAudioSource | null) => void;
   onStatus: (text: string, tone?: ListenStatusTone) => void;
-  onInterimTranscript: (text: string, seq?: number) => void;
+  onInterimTranscript: (text: string, seq?: number, isPartialStream?: boolean) => void;
   onFinalTranscript: (text: string, engineLabel?: string, seq?: number) => void;
   onAutoSendTrigger: () => void;
   onDisplayStreamChange: (hasVideo: boolean) => void;
@@ -76,13 +94,35 @@ export class AudioListenController {
   private stoppedWaitResolver: (() => void) | null = null;
   private reconnectAttempts = 0;
   private httpFallbackMode = false;
+  private desktopSpeechMode = false;
+  private desktopSessionId: string | null = null;
+  private desktopEventUnsub: (() => void) | null = null;
+  private desktopStatusUnsub: (() => void) | null = null;
+  private browserAsrMode = false;
+  private browserStatusUnsub: (() => void) | null = null;
+  private browserUtteranceChunks: Int16Array[] = [];
+  private browserUtteranceSamples = 0;
+  private browserLastSpeechSample = 0;
+  private browserLastInterimSamples = 0;
+  private browserInterimBusy = false;
+  private browserCompletedInterims = new Map<
+    number,
+    { coveredSamples: number; text: string; label: string }
+  >();
+  private browserInFlightInterim: {
+    seq: number;
+    coveredSamples: number;
+    promise: Promise<void>;
+  } | null = null;
+  private browserSeq = 0;
+  private browserQueue: Promise<void> = Promise.resolve();
   private fallbackUtteranceChunks: Int16Array[] = [];
   private fallbackUtteranceSamples = 0;
   private fallbackSeq = 0;
   private fallbackQueue: Promise<void> = Promise.resolve();
 
-  private engineMode: LocalSpeechEngineId = "local-streaming";
-  private engineLabel = "Local Streaming ASR";
+  private engineMode: LocalSpeechEngineId = "browser-moonshine-wasm";
+  private engineLabel = "Browser Moonshine Base";
   private hasSpokenSegment = false;
   private lastSpeechAt = 0;
   private utteranceStartedAt = 0;
@@ -227,6 +267,36 @@ export class AudioListenController {
     if (!pcm) {
       throw new Error("Start Listen first so recent speaker audio is buffered (need at least 1s of audio).");
     }
+
+    if (typeof window !== "undefined" && hasDesktopLocalSpeechBridge(window.aiBridgeDesktop) && window.aiBridgeDesktop?.transcribeSpeechPcm) {
+      const result = await window.aiBridgeDesktop.transcribeSpeechPcm(pcm.slice());
+      if (!result?.ok && result?.error) {
+        throw new Error(result.error);
+      }
+      if (result.skippedSilence) return null;
+      const cleaned = cleanInterviewTranscript(result.text || "");
+      if (!cleaned) return null;
+      const label = String(result.label || result.engine || this.engineLabel);
+      this.callbacks.onFinalTranscript(cleaned, label);
+      return { text: cleaned, engine: label };
+    }
+
+    if (browserSpeechClient.isSupported()) {
+      try {
+        const result = await browserSpeechClient.transcribePcm16(pcm, {
+          mode: "replay"
+        });
+        if (result.skippedSilence) return null;
+        const cleaned = cleanInterviewTranscript(result.text || "");
+        if (!cleaned) return null;
+        const label = result.label || this.engineLabel;
+        this.callbacks.onFinalTranscript(cleaned, label);
+        return { text: cleaned, engine: label };
+      } catch {
+        // Fall back cleanly to server /api/transcribe-pcm if browser runtime failed
+      }
+    }
+
     const res = await authFetch("/api/transcribe-pcm", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
@@ -414,6 +484,369 @@ export class AudioListenController {
         }
       })
       .catch(() => {});
+  }
+
+  private mergeBrowserUtteranceChunks(chunks: Int16Array[], totalSamples: number): Int16Array {
+    const merged = new Int16Array(totalSamples);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return merged;
+  }
+
+  private runBrowserInterimPass(): void {
+    if (!this.browserAsrMode || !this.listening || this.browserInterimBusy) return;
+    if (this.browserUtteranceSamples < BROWSER_FIRST_INTERIM_SAMPLES) return;
+
+    this.browserInterimBusy = true;
+    const targetSeq = this.browserSeq;
+    const sourceSnapshot = this.activeSource;
+    const coveredSamples = this.browserUtteranceSamples;
+    this.browserLastInterimSamples = coveredSamples;
+    const snapshot = this.mergeBrowserUtteranceChunks(
+      this.browserUtteranceChunks,
+      coveredSamples
+    );
+
+    const runPromise = browserSpeechClient
+      .transcribePcm16(snapshot, {
+        mode: "interim",
+        seq: targetSeq,
+        onPartialText: (partialRaw) => {
+          if (
+            !this.listening ||
+            !this.browserAsrMode ||
+            this.activeSource !== sourceSnapshot ||
+            targetSeq !== this.browserSeq
+          ) {
+            return;
+          }
+          const partialClean = cleanInterviewTranscript(partialRaw || "");
+          if (partialClean) {
+            this.callbacks.onInterimTranscript(partialClean, targetSeq, true);
+          }
+        }
+      })
+      .then((res) => {
+        if (
+          !this.browserAsrMode ||
+          this.activeSource !== sourceSnapshot ||
+          res.superseded ||
+          res.skippedSilence
+        ) {
+          return;
+        }
+        const cleaned = cleanInterviewTranscript(res.text || "");
+        if (cleaned) {
+          this.browserCompletedInterims.set(targetSeq, {
+            coveredSamples,
+            text: cleaned,
+            label: res.label || this.engineLabel
+          });
+          if (this.browserCompletedInterims.size > 12) {
+            const oldestKey = this.browserCompletedInterims.keys().next().value;
+            if (typeof oldestKey === "number") {
+              this.browserCompletedInterims.delete(oldestKey);
+            }
+          }
+          if (this.listening && targetSeq === this.browserSeq) {
+            this.callbacks.onInterimTranscript(cleaned, targetSeq, false);
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.browserInterimBusy = false;
+        if (this.browserInFlightInterim?.promise === runPromise) {
+          this.browserInFlightInterim = null;
+        }
+      });
+
+    this.browserInFlightInterim = {
+      seq: targetSeq,
+      coveredSamples,
+      promise: runPromise
+    };
+  }
+
+  private flushBrowserUtterance(rolling: boolean, allowDuringStop = false): void {
+    if (this.browserUtteranceSamples <= 0) return;
+    const merged = this.mergeBrowserUtteranceChunks(
+      this.browserUtteranceChunks,
+      this.browserUtteranceSamples
+    );
+    const speechSampleSnapshot = this.browserLastSpeechSample;
+    const inFlightSnapshot = this.browserInFlightInterim;
+
+    let chunkToTranscribe = merged;
+    let keptTailSamples = 0;
+
+    if (rolling && merged.length > BROWSER_ROLLING_OVERLAP_SAMPLES) {
+      const searchMin = Math.max(
+        BROWSER_ROLLING_OVERLAP_SAMPLES,
+        merged.length - BROWSER_QUIET_SPLIT_SEARCH_SAMPLES
+      );
+      const splitEnd = findQuietSplitOffset(merged, searchMin, merged.length);
+      chunkToTranscribe = merged.subarray(0, splitEnd);
+      const overlapStart = Math.max(0, splitEnd - BROWSER_ROLLING_OVERLAP_SAMPLES);
+      const tail = merged.slice(overlapStart);
+      this.browserUtteranceChunks = [tail];
+      this.browserUtteranceSamples = tail.length;
+      keptTailSamples = Math.max(0, speechSampleSnapshot - overlapStart);
+    } else {
+      this.browserUtteranceChunks = [];
+      this.browserUtteranceSamples = 0;
+    }
+    this.browserLastInterimSamples = 0;
+    this.browserLastSpeechSample = keptTailSamples;
+
+    if (chunkToTranscribe.length < TARGET_SAMPLE_RATE * 0.22) {
+      return;
+    }
+
+    const seq = this.browserSeq++;
+    const sourceSnapshot = this.activeSource;
+
+    const commitFinal = (cleaned: string, label: string) => {
+      if (cleaned && (this.listening || allowDuringStop)) {
+        this.hasSpokenSegment = true;
+        this.callbacks.onInterimTranscript("", seq);
+        this.callbacks.onFinalTranscript(cleaned, label, seq);
+        if (this.capturingAudio && this.listening) {
+          this.scheduleAutoSend();
+        }
+      }
+    };
+
+    this.browserQueue = this.browserQueue
+      .then(async () => {
+        if ((!this.listening && !allowDuringStop) || this.activeSource !== sourceSnapshot) {
+          return;
+        }
+
+        if (!rolling) {
+          if (
+            inFlightSnapshot &&
+            inFlightSnapshot.seq === seq &&
+            inFlightSnapshot.coveredSamples >= Math.max(0, speechSampleSnapshot - 1200)
+          ) {
+            await inFlightSnapshot.promise.catch(() => {});
+          }
+
+          const cachedInterim = this.browserCompletedInterims.get(seq) ?? null;
+          this.browserCompletedInterims.delete(seq);
+          if (
+            cachedInterim &&
+            shouldPromoteBrowserInterimToFinal({
+              lastInterim: { seq, ...cachedInterim },
+              seq,
+              lastSpeechSample: speechSampleSnapshot
+            })
+          ) {
+            commitFinal(cachedInterim.text, cachedInterim.label);
+            return;
+          }
+        } else {
+          this.browserCompletedInterims.delete(seq);
+        }
+
+        const result = await browserSpeechClient.transcribePcm16(chunkToTranscribe, {
+          mode: "final",
+          seq,
+          onPartialText: rolling
+            ? undefined
+            : (partialRaw) => {
+                if (!this.listening || !this.browserAsrMode || this.activeSource !== sourceSnapshot) {
+                  return;
+                }
+                const partialClean = cleanInterviewTranscript(partialRaw || "");
+                if (partialClean) {
+                  this.callbacks.onInterimTranscript(partialClean, seq, true);
+                }
+              }
+        });
+        if (result.skippedSilence) return;
+        const cleaned = cleanInterviewTranscript(result.text || "");
+        commitFinal(cleaned, result.label || this.engineLabel);
+      })
+      .catch(() => {});
+  }
+
+  private unsubscribeBrowserStatus(): void {
+    if (this.browserStatusUnsub) {
+      this.browserStatusUnsub();
+      this.browserStatusUnsub = null;
+    }
+  }
+
+  private unsubscribeDesktopSpeech(): void {
+    if (this.desktopEventUnsub) {
+      this.desktopEventUnsub();
+      this.desktopEventUnsub = null;
+    }
+    if (this.desktopStatusUnsub) {
+      this.desktopStatusUnsub();
+      this.desktopStatusUnsub = null;
+    }
+  }
+
+  private emitListeningReadyStatus(source: ListenAudioSource | null, label: string): void {
+    this.callbacks.onStatus(
+      source === "mic"
+        ? `Listening: Outside Mic Only (${label})`
+        : `Listening: System Audio Only (${label} · ignores outside noise)`,
+      "info"
+    );
+  }
+
+  private async activateDesktopSpeechMode(
+    attemptId: number,
+    source: ListenAudioSource
+  ): Promise<boolean> {
+    if (typeof window === "undefined" || !hasDesktopLocalSpeechBridge(window.aiBridgeDesktop)) {
+      return false;
+    }
+    const desktop = window.aiBridgeDesktop!;
+    this.unsubscribeDesktopSpeech();
+    this.desktopSpeechMode = true;
+    this.desktopSessionId = null;
+
+    this.desktopEventUnsub = desktop.onSpeechEvent!((ev) => {
+      if (!ev || ev.sessionId !== this.desktopSessionId) return;
+      if (ev.type === "interim") {
+        const cleaned = cleanInterviewTranscript(ev.text || "");
+        if (cleaned) {
+          this.callbacks.onInterimTranscript(cleaned, ev.seq, Boolean(ev.isPartialStream));
+        }
+        return;
+      }
+      if (ev.type === "final") {
+        const cleaned = cleanInterviewTranscript(ev.text || "");
+        if (cleaned) {
+          this.hasSpokenSegment = true;
+          this.callbacks.onInterimTranscript("", ev.seq);
+          this.callbacks.onFinalTranscript(
+            cleaned,
+            String(ev.label || ev.engine || this.engineLabel),
+            ev.seq
+          );
+          if (this.capturingAudio && this.listening) {
+            this.scheduleAutoSend();
+          }
+        }
+        return;
+      }
+      if (ev.type === "error" && ev.error) {
+        this.callbacks.onStatus(ev.error, "error");
+      }
+    });
+
+    if (typeof desktop.onSpeechStatus === "function") {
+      this.desktopStatusUnsub = desktop.onSpeechStatus((snap) => {
+        if (attemptId !== this.startSeq || !this.desktopSpeechMode) return;
+        if (snap.phase === "loading") {
+          const pct = snap.progressPercent > 0 ? ` (${snap.progressPercent}%)` : "";
+          this.callbacks.onStatus(
+            `Preparing local desktop speech AI${pct} — saved offline on your PC...`,
+            "info"
+          );
+        } else if (snap.phase === "ready" && snap.label) {
+          this.engineMode = snap.engine || "local-streaming";
+          this.engineLabel = snap.label;
+          if (this.listening && this.activeSource === source) {
+            this.emitListeningReadyStatus(source, this.engineLabel);
+          }
+        }
+      });
+    }
+
+    const started = await desktop.startSpeechSession!({ source });
+    if (attemptId !== this.startSeq || !started?.ok || !started.sessionId) {
+      if (started?.sessionId) {
+        void desktop.stopSpeechSession?.(started.sessionId).catch(() => {});
+      }
+      this.unsubscribeDesktopSpeech();
+      this.desktopSpeechMode = false;
+      this.desktopSessionId = null;
+      return false;
+    }
+
+    this.desktopSessionId = started.sessionId;
+    this.engineMode = started.engine || "local-streaming";
+    this.engineLabel = started.label || "Desktop Local (Zipformer + Moonshine)";
+    if (started.status?.phase === "loading") {
+      const pct = started.status.progressPercent > 0 ? ` (${started.status.progressPercent}%)` : "";
+      this.callbacks.onStatus(
+        `Preparing local desktop speech AI${pct} — saved offline on your PC...`,
+        "info"
+      );
+    } else {
+      this.emitListeningReadyStatus(source, this.engineLabel);
+    }
+    return true;
+  }
+
+  private async activateBrowserSpeechMode(attemptId: number, source: ListenAudioSource): Promise<boolean> {
+    if (!browserSpeechClient.isSupported()) {
+      return false;
+    }
+
+    this.unsubscribeBrowserStatus();
+    this.browserAsrMode = true;
+    this.browserUtteranceChunks = [];
+    this.browserUtteranceSamples = 0;
+    this.browserLastSpeechSample = 0;
+    this.browserLastInterimSamples = 0;
+    this.browserInterimBusy = false;
+    this.browserCompletedInterims.clear();
+    this.browserInFlightInterim = null;
+
+    const currentSnap = browserSpeechClient.getStatus();
+    if (currentSnap.phase === "ready" && currentSnap.engine) {
+      this.engineMode = currentSnap.engine;
+      this.engineLabel = currentSnap.label || "Browser Moonshine Base";
+      this.emitListeningReadyStatus(source, this.engineLabel);
+      return true;
+    }
+
+    this.browserStatusUnsub = browserSpeechClient.subscribe((snap) => {
+      if (attemptId !== this.startSeq || !this.browserAsrMode) return;
+      if (snap.phase === "loading") {
+        const pct = snap.progressPercent > 0 ? ` (${snap.progressPercent}%)` : "";
+        this.callbacks.onStatus(
+          `Preparing browser speech AI${pct} — saved offline after first load...`,
+          "info"
+        );
+      } else if (snap.phase === "ready" && snap.engine) {
+        this.engineMode = snap.engine;
+        this.engineLabel = snap.label || "Browser Moonshine Base";
+        if (this.listening && this.activeSource === source) {
+          this.emitListeningReadyStatus(source, this.engineLabel);
+        }
+        this.unsubscribeBrowserStatus();
+      }
+    });
+
+    // Warm in background so audio ring capture starts immediately without dropping initial words;
+    // if browser WASM/WebGPU initialization fails, fall back automatically to server WS/HTTP ASR.
+    void browserSpeechClient.prewarm().catch(async () => {
+      this.unsubscribeBrowserStatus();
+      if (attemptId !== this.startSeq || !this.listening || !this.browserAsrMode) return;
+      this.browserAsrMode = false;
+      this.callbacks.onStatus("Browser speech unavailable — switching to server speech stream...", "warn");
+      try {
+        await this.connectWebSocket();
+      } catch {
+        const httpOk = await this.activateHttpFallbackIfAuthorized();
+        if (!httpOk && this.listening) {
+          this.callbacks.onStatus("Speech transcription unavailable right now.", "error");
+        }
+      }
+    });
+
+    return true;
   }
 
   private scheduleWebSocketReconnect(): void {
@@ -622,8 +1055,15 @@ export class AudioListenController {
       this.callbacks.onAudioLevel(rms);
     }
 
-    const wsReady = !this.httpFallbackMode && this.ws && this.ws.readyState === WebSocket.OPEN;
-    if (!wsReady && !this.httpFallbackMode) return;
+    const desktopReady =
+      this.desktopSpeechMode && Boolean(this.desktopSessionId && typeof window !== "undefined" && window.aiBridgeDesktop?.pushSpeechPcm);
+    const wsReady =
+      !desktopReady &&
+      !this.httpFallbackMode &&
+      !this.browserAsrMode &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN;
+    if (!desktopReady && !wsReady && !this.httpFallbackMode && !this.browserAsrMode) return;
 
     // Isolated progressive VAD + low-latency PCM frames (never merges system and mic audio)
     const now = Date.now();
@@ -634,7 +1074,12 @@ export class AudioListenController {
       : speechThreshold;
 
     const pushChunk = (buf: Int16Array) => {
-      if (this.httpFallbackMode) {
+      if (desktopReady && this.desktopSessionId) {
+        void window.aiBridgeDesktop?.pushSpeechPcm?.(this.desktopSessionId, buf.slice()).catch(() => {});
+      } else if (this.browserAsrMode) {
+        this.browserUtteranceChunks.push(buf);
+        this.browserUtteranceSamples += buf.length;
+      } else if (this.httpFallbackMode) {
         this.fallbackUtteranceChunks.push(buf);
         this.fallbackUtteranceSamples += buf.length;
       } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -645,7 +1090,11 @@ export class AudioListenController {
     };
 
     const endUtterance = (rolling: boolean) => {
-      if (this.httpFallbackMode) {
+      if (desktopReady && this.desktopSessionId) {
+        void window.aiBridgeDesktop?.endSpeechUtterance?.(this.desktopSessionId, rolling).catch(() => {});
+      } else if (this.browserAsrMode) {
+        this.flushBrowserUtterance(rolling, false);
+      } else if (this.httpFallbackMode) {
         this.flushFallbackUtterance();
       } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         try {
@@ -670,22 +1119,44 @@ export class AudioListenController {
       }
       this.lastSpeechAt = now;
       pushChunk(samples);
+      if (this.browserAsrMode) {
+        this.browserLastSpeechSample = this.browserUtteranceSamples;
+      }
 
-      if (now - this.utteranceStartedAt >= MAX_LOCAL_UTTERANCE_MS) {
-        // Keep continuous speech active and advance timer cleanly for 900ms rolling overlap
-        this.utteranceStartedAt = now - 900;
+      if (this.browserAsrMode && !this.browserInterimBusy) {
+        if (
+          (this.browserLastInterimSamples === 0 &&
+            this.browserUtteranceSamples >= BROWSER_FIRST_INTERIM_SAMPLES) ||
+          (this.browserLastInterimSamples > 0 &&
+            this.browserUtteranceSamples - this.browserLastInterimSamples >=
+              BROWSER_INTERIM_STEP_SAMPLES)
+        ) {
+          this.runBrowserInterimPass();
+        }
+      }
+
+      const maxUtteranceMs = this.browserAsrMode ? BROWSER_MAX_UTTERANCE_MS : MAX_LOCAL_UTTERANCE_MS;
+      const rollingOverlapMs = this.browserAsrMode ? BROWSER_ROLLING_OVERLAP_MS : 900;
+      if (now - this.utteranceStartedAt >= maxUtteranceMs) {
+        // Keep continuous speech active and advance timer cleanly with rolling overlap
+        this.utteranceStartedAt = now - rollingOverlapMs;
         endUtterance(true);
       }
     } else if (this.inSpeech) {
       pushChunk(samples);
-      if (now - this.lastSpeechAt >= SILENCE_FLUSH_MS) {
+      const silenceElapsed = now - this.lastSpeechAt;
+      const flushThresholdMs =
+        this.browserAsrMode && this.browserUtteranceSamples >= CLAUSE_MIN_SAMPLES
+          ? CLAUSE_PAUSE_FLUSH_MS
+          : SILENCE_FLUSH_MS;
+      if (silenceElapsed >= flushThresholdMs) {
         this.inSpeech = false;
         this.utteranceStartedAt = 0;
         endUtterance(false);
       }
     } else {
       this.preRollFrames.push(samples);
-      if (this.preRollFrames.length > 8) {
+      if (this.preRollFrames.length > 7) {
         this.preRollFrames.shift();
       }
     }
@@ -984,23 +1455,29 @@ export class AudioListenController {
     this.activeStream = stream;
 
     try {
-      try {
-        await this.connectWebSocket();
-      } catch (wsErr) {
-        const msg = wsErr instanceof Error ? wsErr.message : "";
-        if (/sign in/i.test(msg)) {
-          throw wsErr;
-        }
-        // Retry WS once after fresh auth check; if proxy still blocks WS upgrade, fall back to HTTP PCM streaming
-        let connected = false;
-        try {
-          await this.connectWebSocket();
-          connected = true;
-        } catch {
-          connected = await this.activateHttpFallbackIfAuthorized();
-        }
-        if (!connected) {
-          throw wsErr;
+      const desktopReady = await this.activateDesktopSpeechMode(attemptId, source);
+      if (!desktopReady) {
+        const browserReady = await this.activateBrowserSpeechMode(attemptId, source);
+        if (!browserReady) {
+          try {
+            await this.connectWebSocket();
+          } catch (wsErr) {
+            const msg = wsErr instanceof Error ? wsErr.message : "";
+            if (/sign in/i.test(msg)) {
+              throw wsErr;
+            }
+            // Retry WS once after fresh auth check; if proxy still blocks WS upgrade, fall back to HTTP PCM streaming
+            let connected = false;
+            try {
+              await this.connectWebSocket();
+              connected = true;
+            } catch {
+              connected = await this.activateHttpFallbackIfAuthorized();
+            }
+            if (!connected) {
+              throw wsErr;
+            }
+          }
         }
       }
 
@@ -1159,25 +1636,59 @@ export class AudioListenController {
       this.activeStream = null;
     }
 
-    if (this.httpFallbackMode) {
+    this.unsubscribeBrowserStatus();
+
+    if (this.desktopSpeechMode && this.desktopSessionId) {
+      const stopSessionId = this.desktopSessionId;
+      this.desktopSessionId = null;
+      await Promise.race([
+        window.aiBridgeDesktop?.stopSpeechSession?.(stopSessionId).catch(() => {}) ?? Promise.resolve(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2600))
+      ]);
+      this.unsubscribeDesktopSpeech();
+      this.closeCurrentWebSocket(false);
+    } else if (this.browserAsrMode) {
+      this.unsubscribeDesktopSpeech();
+      if (this.browserUtteranceSamples > 0) {
+        this.flushBrowserUtterance(false, true);
+      }
+      await Promise.race([
+        this.browserQueue.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, BROWSER_STOP_FLUSH_WAIT_MS))
+      ]);
+      this.closeCurrentWebSocket(false);
+    } else if (this.httpFallbackMode) {
+      this.unsubscribeDesktopSpeech();
       if (this.fallbackUtteranceSamples > 0) {
         this.flushFallbackUtterance();
       }
       await this.fallbackQueue.catch(() => {});
       this.closeCurrentWebSocket(false);
     } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.unsubscribeDesktopSpeech();
       // Allow server to return final Moonshine upgrade before closing WS
       await this.gracefulStopWebSocket();
     } else {
+      this.unsubscribeDesktopSpeech();
       this.closeCurrentWebSocket(false);
     }
 
     this.listening = false;
     this.activeSource = null;
     this.httpFallbackMode = false;
+    this.desktopSpeechMode = false;
+    this.desktopSessionId = null;
+    this.browserAsrMode = false;
     this.reconnectAttempts = 0;
     this.inSpeech = false;
     this.preRollFrames = [];
+    this.browserUtteranceChunks = [];
+    this.browserUtteranceSamples = 0;
+    this.browserLastSpeechSample = 0;
+    this.browserLastInterimSamples = 0;
+    this.browserInterimBusy = false;
+    this.browserCompletedInterims.clear();
+    this.browserInFlightInterim = null;
     this.fallbackUtteranceChunks = [];
     this.fallbackUtteranceSamples = 0;
     this.callbacks.onListeningChange(false);

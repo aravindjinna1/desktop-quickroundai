@@ -12,6 +12,7 @@ import {
 } from "./db/admin.repo";
 import { closeBrowserBridge } from "./services/ai-providers.service";
 import { warmUpLocalWhisper } from "./services/speech.service";
+import { shouldWarmUpLocalSpeechOnBoot } from "./services/speech.helpers";
 import { terminateOcrWorker } from "./services/ocr.service";
 import { createListenWebSocketHandler } from "./ws/listen.ws";
 import { parseAllowedCorsOrigins, isAllowedCorsOrigin } from "./middleware/security.middleware";
@@ -158,10 +159,24 @@ export async function bootstrap(): Promise<void> {
     try {
       await nextApp.prepare();
     } catch (err) {
-      logger.error("Next.js prepare failed", {
-        error: err instanceof Error ? err.stack || err.message : String(err)
-      });
-      throw err;
+      if (dev) {
+        logger.warn("Next.js dev prepare failed; clearing .next/dev cache and retrying once", {
+          error: err instanceof Error ? err.message : String(err)
+        });
+        try {
+          fs.rmSync(path.join(clientDir, ".next", "dev"), { recursive: true, force: true });
+        } catch {
+          // Best-effort cache reset
+        }
+        nextApp = nextFactory({ dev, dir: clientDir });
+        nextHandler = nextApp.getRequestHandler();
+        await nextApp.prepare();
+      } else {
+        logger.error("Next.js prepare failed", {
+          error: err instanceof Error ? err.stack || err.message : String(err)
+        });
+        throw err;
+      }
     }
   }
 
@@ -253,16 +268,18 @@ export async function bootstrap(): Promise<void> {
       warmReq.on("error", () => {});
     }
 
-    const isCloudRunServerless = Boolean(process.env.K_SERVICE);
     if (
-      cfg.nodeEnv !== "test" &&
-      !isCloudRunServerless &&
-      process.env.AI_BRIDGE_WARMUP_WHISPER !== "false"
+      shouldWarmUpLocalSpeechOnBoot({
+        nodeEnv: cfg.nodeEnv,
+        env: process.env
+      })
     ) {
       whisperWarmupTimer = setTimeout(() => {
         warmUpLocalWhisper();
       }, 1500);
       whisperWarmupTimer.unref();
+    } else {
+      logger.info("Server speech model pre-warmup paused (browser ASR active; set AI_BRIDGE_WARMUP_WHISPER=true to resume).");
     }
   });
 

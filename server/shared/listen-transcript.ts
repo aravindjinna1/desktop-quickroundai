@@ -234,6 +234,32 @@ export function composeLiveComposerText(committedRaw: string, liveDraftRaw: stri
 }
 
 /**
+ * Prevents live TextStreamer passes from regressing a multi-word interim draft back
+ * to a 1-2 word prefix while a subsequent interim pass re-decodes the growing utterance.
+ */
+export function resolveStreamInterimText(
+  currentDisplayed: string,
+  incoming: string,
+  isPartialStream: boolean
+): string {
+  const cur = String(currentDisplayed || "").replace(/\s+/g, " ").trim();
+  const next = String(incoming || "").replace(/\s+/g, " ").trim();
+
+  if (!next) return "";
+  if (!cur || !isPartialStream) return next;
+
+  const curWords = splitWords(cur);
+  const nextWords = splitWords(next);
+
+  // Hold longer displayed draft steady until streaming reaches at least the current word count
+  if (curWords.length > 1 && nextWords.length < curWords.length) {
+    return cur;
+  }
+
+  return next;
+}
+
+/**
  * Advances `displayedRaw` toward `targetRaw` by at most one newly added word per tick,
  * updating any revised prefix words immediately so word-by-word dictation feels smooth
  * like real-time streaming even when ASR models revise or deliver multi-word bursts.

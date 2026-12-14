@@ -42,3 +42,41 @@ export function hasLiveMediaTrack(
   if (!Array.isArray(tracks) || tracks.length === 0) return false;
   return tracks.some((t) => t?.readyState === "live");
 }
+
+export type SpeechTransportMode = "desktop-local" | "browser-wasm" | "server-ws";
+
+export function hasDesktopLocalSpeechBridge(
+  desktop:
+    | {
+        isElectron?: boolean;
+        startSpeechSession?: unknown;
+        pushSpeechPcm?: unknown;
+        stopSpeechSession?: unknown;
+        onSpeechEvent?: unknown;
+      }
+    | null
+    | undefined
+): boolean {
+  return Boolean(
+    desktop &&
+      desktop.isElectron &&
+      typeof desktop.startSpeechSession === "function" &&
+      typeof desktop.pushSpeechPcm === "function" &&
+      typeof desktop.stopSpeechSession === "function" &&
+      typeof desktop.onSpeechEvent === "function"
+  );
+}
+
+export function selectSpeechTransportMode(opts: {
+  desktop?: Parameters<typeof hasDesktopLocalSpeechBridge>[0];
+  browserSpeechSupported?: boolean;
+}): SpeechTransportMode {
+  if (hasDesktopLocalSpeechBridge(opts.desktop)) {
+    return "desktop-local";
+  }
+  if (opts.browserSpeechSupported) {
+    return "browser-wasm";
+  }
+  return "server-ws";
+}
+

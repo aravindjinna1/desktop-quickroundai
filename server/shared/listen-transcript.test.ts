@@ -7,7 +7,8 @@ import {
   composeLiveComposerText,
   deduplicateRepeatedPhrases,
   formatLiveStreamingDraft,
-  mergeTranscriptOverlap
+  mergeTranscriptOverlap,
+  resolveStreamInterimText
 } from "./listen-transcript";
 
 test("deduplicateRepeatedPhrases collapses accidental decoder loops without breaking normal words", () => {
@@ -107,6 +108,25 @@ test("composeLiveComposerText joins committed prefix with live streaming words c
   assert.equal(
     composeLiveComposerText("Explain the event", "event loop phases"),
     "Explain the event loop phases"
+  );
+});
+
+test("resolveStreamInterimText preserves longer draft during partial stream re-decodes and allows completed updates", () => {
+  assert.equal(
+    resolveStreamInterimText("And so my fellow Americans", "And", true),
+    "And so my fellow Americans"
+  );
+  assert.equal(
+    resolveStreamInterimText("And so my fellow Americans", "And so my fellow", true),
+    "And so my fellow Americans"
+  );
+  assert.equal(
+    resolveStreamInterimText("And so my fellow Americans", "And so my fellow Americans ask", true),
+    "And so my fellow Americans ask"
+  );
+  assert.equal(
+    resolveStreamInterimText("And so my fellow Americans", "And so", false),
+    "And so"
   );
 });
 

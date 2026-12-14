@@ -17,6 +17,30 @@ contextBridge.exposeInMainWorld("aiBridgeDesktop", {
   toggleWindow: () => ipcRenderer.invoke("ai-bridge:toggle-window"),
   closeWindow: () => ipcRenderer.invoke("ai-bridge:close-window"),
   getWindowVisibility: () => ipcRenderer.invoke("ai-bridge:get-window-visibility"),
+  getSpeechStatus: () => ipcRenderer.invoke("ai-bridge:speech-get-status"),
+  prewarmSpeech: () => ipcRenderer.invoke("ai-bridge:speech-prewarm"),
+  startSpeechSession: (options) =>
+    ipcRenderer.invoke("ai-bridge:speech-start-session", options || {}),
+  pushSpeechPcm: (sessionId, pcmInt16Data) =>
+    ipcRenderer.invoke("ai-bridge:speech-push-pcm", sessionId, pcmInt16Data),
+  endSpeechUtterance: (sessionId, rolling) =>
+    ipcRenderer.invoke("ai-bridge:speech-end-utterance", sessionId, Boolean(rolling)),
+  stopSpeechSession: (sessionId) =>
+    ipcRenderer.invoke("ai-bridge:speech-stop-session", sessionId),
+  transcribeSpeechPcm: (pcmInt16Data) =>
+    ipcRenderer.invoke("ai-bridge:speech-transcribe-pcm", pcmInt16Data),
+  onSpeechEvent: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("ai-bridge:speech-event", handler);
+    return () => ipcRenderer.removeListener("ai-bridge:speech-event", handler);
+  },
+  onSpeechStatus: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const handler = (_event, status) => callback(status);
+    ipcRenderer.on("ai-bridge:speech-status", handler);
+    return () => ipcRenderer.removeListener("ai-bridge:speech-status", handler);
+  },
   onWindowVisibilityChange: (callback) => {
     if (typeof callback !== "function") return () => {};
     const handler = (_event, payload) => callback(payload);

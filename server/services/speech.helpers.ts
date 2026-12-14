@@ -598,3 +598,21 @@ export function resolveSpeechNumThreads(opts: {
   return Math.max(1, Math.min(maxThreads, normalizedHostCpus));
 }
 
+/**
+ * Controls automatic backend speech model warmup at server boot.
+ * Paused by default in favor of zero-server-RAM client-side browser ASR;
+ * set AI_BRIDGE_WARMUP_WHISPER=true (or AI_BRIDGE_SPEECH_MODE=server) to resume server warmup.
+ */
+export function shouldWarmUpLocalSpeechOnBoot(opts: {
+  nodeEnv?: string;
+  env?: Record<string, string | undefined>;
+} = {}): boolean {
+  const env = opts.env ?? process.env;
+  const nodeEnv = opts.nodeEnv ?? env.NODE_ENV;
+  if (nodeEnv === "test") return false;
+  if (env.K_SERVICE) return false;
+  const warmupFlag = String(env.AI_BRIDGE_WARMUP_WHISPER || "").trim().toLowerCase();
+  const speechMode = String(env.AI_BRIDGE_SPEECH_MODE || "").trim().toLowerCase();
+  return warmupFlag === "true" || warmupFlag === "1" || speechMode === "server";
+}
+

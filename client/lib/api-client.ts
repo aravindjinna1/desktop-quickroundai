@@ -1,5 +1,5 @@
 import type { PublicUser } from "@/shared/types";
-import { apiUrl } from "./backend-url";
+import { fetchWithBackendResilience } from "./backend-url";
 
 export const TOKEN_KEY = "ai_bridge_auth_token";
 export const REMEMBER_EMAIL_KEY = "ai_bridge_remember_email";
@@ -70,10 +70,14 @@ async function tryRefreshAccessToken(): Promise<{ token: string; user: PublicUse
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async () => {
     try {
-      const res = await fetch(apiUrl("/api/auth/refresh"), {
-        method: "POST",
-        credentials: "include"
-      });
+      const res = await fetchWithBackendResilience(
+        "/api/auth/refresh",
+        {
+          method: "POST",
+          credentials: "include"
+        },
+        { primaryRetryDelaysMs: [1200] }
+      );
       if (!res.ok) return null;
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
@@ -119,7 +123,6 @@ export async function fetchAuthMe(): Promise<{
 }
 
 export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  const targetUrl = apiUrl(url);
   const buildHeaders = (overrideToken?: string | null) => {
     const headers = new Headers(options.headers || {});
     const token = overrideToken ?? getAuthToken();
@@ -129,11 +132,15 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
     return headers;
   };
 
-  let response = await fetch(targetUrl, {
-    ...options,
-    headers: buildHeaders(),
-    credentials: "include"
-  });
+  let response = await fetchWithBackendResilience(
+    url,
+    {
+      ...options,
+      headers: buildHeaders(),
+      credentials: "include"
+    },
+    { primaryRetryDelaysMs: [1200] }
+  );
 
   if (
     response.status === 401 &&
@@ -144,11 +151,15 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
   ) {
     const refreshed = await tryRefreshAccessToken();
     if (refreshed?.token) {
-      response = await fetch(targetUrl, {
-        ...options,
-        headers: buildHeaders(refreshed.token),
-        credentials: "include"
-      });
+      response = await fetchWithBackendResilience(
+        url,
+        {
+          ...options,
+          headers: buildHeaders(refreshed.token),
+          credentials: "include"
+        },
+        { primaryRetryDelaysMs: [1200] }
+      );
     } else {
       clearAuthStorage();
     }

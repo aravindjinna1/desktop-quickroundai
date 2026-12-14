@@ -179,7 +179,14 @@ export interface ContactTicketSummary {
   createdAt: string | Date;
 }
 
-export type LocalSpeechEngineId = "local-streaming" | "local-moonshine" | "local-whisper";
+export type LocalSpeechEngineId =
+  | "local-streaming"
+  | "local-moonshine"
+  | "local-whisper"
+  | "browser-moonshine-webgpu"
+  | "browser-moonshine-wasm"
+  | "browser-whisper-webgpu"
+  | "browser-whisper-wasm";
 
 export interface SpeechEngineInfo {
   engine: LocalSpeechEngineId;
@@ -224,11 +231,78 @@ export interface DesktopUpdaterStatus {
   installOnQuitArmed: boolean;
 }
 
+export type DesktopSpeechPhase = "idle" | "loading" | "ready" | "error";
+
+export interface DesktopSpeechStatusSnapshot {
+  phase: DesktopSpeechPhase;
+  progressPercent: number;
+  engine: LocalSpeechEngineId | null;
+  model: string | null;
+  label: string | null;
+  streamingReady: boolean;
+  asrReady: boolean;
+  error: string | null;
+}
+
+export type DesktopSpeechEvent =
+  | {
+      type: "interim";
+      sessionId: string;
+      text: string;
+      seq?: number;
+      isPartialStream?: boolean;
+      durationMs?: number;
+    }
+  | {
+      type: "final";
+      sessionId: string;
+      text: string;
+      engine?: LocalSpeechEngineId | string;
+      label?: string;
+      durationMs?: number;
+      seq?: number;
+    }
+  | {
+      type: "error";
+      sessionId: string;
+      error: string;
+    };
+
 export interface DesktopBridgeApi {
   isElectron: boolean;
   readScreen?: () => Promise<{ ok: boolean; text?: string; error?: string; confidence?: number | null; lineCount?: number; charCount?: number }>;
   captureScreenImage?: () => Promise<{ ok: boolean; imageDataUrl?: string; error?: string }>;
-  getListenCapabilities?: () => Promise<{ ok: boolean; isElectron: boolean; autoAllowSystemAudio: boolean; platform: string }>;
+  getListenCapabilities?: () => Promise<{
+    ok: boolean;
+    isElectron: boolean;
+    autoAllowSystemAudio: boolean;
+    localSpeechAvailable?: boolean;
+    platform: string;
+  }>;
+  getSpeechStatus?: () => Promise<{ ok: boolean } & DesktopSpeechStatusSnapshot>;
+  prewarmSpeech?: () => Promise<{ ok: boolean } & DesktopSpeechStatusSnapshot>;
+  startSpeechSession?: (options?: { source?: string }) => Promise<{
+    ok: boolean;
+    sessionId: string;
+    engine?: LocalSpeechEngineId;
+    model?: string;
+    label?: string;
+    status?: DesktopSpeechStatusSnapshot;
+  }>;
+  pushSpeechPcm?: (sessionId: string, pcmInt16Data: Int16Array | ArrayBuffer) => Promise<{ ok: boolean; error?: string }>;
+  endSpeechUtterance?: (sessionId: string, rolling?: boolean) => Promise<{ ok: boolean }>;
+  stopSpeechSession?: (sessionId: string) => Promise<{ ok: boolean }>;
+  transcribeSpeechPcm?: (pcmInt16Data: Int16Array | ArrayBuffer) => Promise<{
+    ok: boolean;
+    text?: string;
+    skippedSilence?: boolean;
+    engine?: LocalSpeechEngineId | string;
+    label?: string;
+    durationMs?: number;
+    error?: string;
+  }>;
+  onSpeechEvent?: (callback: (payload: DesktopSpeechEvent) => void) => () => void;
+  onSpeechStatus?: (callback: (status: DesktopSpeechStatusSnapshot) => void) => () => void;
   getAppInfo?: () => Promise<{
     ok: boolean;
     name: string;

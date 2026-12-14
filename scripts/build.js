@@ -56,10 +56,7 @@ runStep(
   CLIENT_DIR
 );
 
-for (const pruneDir of [
-  path.join(CLIENT_DIR, ".next", "cache"),
-  path.join(CLIENT_DIR, ".next", "dev")
-]) {
+for (const pruneDir of [path.join(CLIENT_DIR, ".next", "cache")]) {
   try {
     if (fsModule.existsSync(pruneDir)) {
       fsModule.rmSync(pruneDir, { recursive: true, force: true });

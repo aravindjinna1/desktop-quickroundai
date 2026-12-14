@@ -2,7 +2,7 @@
 
 import { getApp, getApps, initializeApp, type FirebaseApp, type FirebaseOptions } from "firebase/app";
 import { getAuth, GoogleAuthProvider, signInWithPopup, type Auth } from "firebase/auth";
-import { apiUrl } from "./backend-url";
+import { fetchWithBackendResilience } from "./backend-url";
 
 export interface FirebaseConfigResponse {
   ok?: boolean;
@@ -13,6 +13,11 @@ export interface FirebaseConfigResponse {
 let cachedConfig: FirebaseOptions | null = null;
 let cachedEnabled: boolean | null = null;
 let configPromise: Promise<FirebaseOptions | null> | null = null;
+
+export function resetFirebaseConfigCache(): void {
+  cachedEnabled = null;
+  configPromise = null;
+}
 
 function initFirebaseAuthFromConfig(config: FirebaseOptions): { app: FirebaseApp; auth: Auth } {
   const app = getApps().length > 0 ? getApp() : initializeApp(config);
@@ -27,10 +32,14 @@ export async function preloadFirebaseGoogleAuth(): Promise<boolean> {
   }
   if (cachedEnabled === false) return false;
   if (!configPromise) {
-    configPromise = fetch(apiUrl("/api/auth/firebase-config"), {
-      method: "GET",
-      cache: "no-store"
-    })
+    configPromise = fetchWithBackendResilience(
+      "/api/auth/firebase-config",
+      {
+        method: "GET",
+        cache: "no-store"
+      },
+      { primaryRetryDelaysMs: [1500] }
+    )
       .then((res) => (res.ok ? (res.json() as Promise<FirebaseConfigResponse>) : null))
       .then((data) => {
         if (data?.enabled && data.config && data.config.apiKey && data.config.projectId) {
