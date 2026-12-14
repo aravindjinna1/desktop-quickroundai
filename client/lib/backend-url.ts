@@ -287,7 +287,7 @@ export function getBackendCandidateBaseUrls(options?: {
 
   const ordered: string[] = [primary];
   if (isCombinedSelfHostedLocation(browserLoc)) {
-    ordered.push(renderUrl);
+    ordered.push(renderUrl, "");
   } else {
     ordered.push(renderUrl, fallbackUrl);
     if (sharedUrl && sharedUrl !== fallbackUrl) {
@@ -367,6 +367,76 @@ function isTransientGatewayStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
+const UNREACHABLE_FALLBACK_TTL_MS = 3 * 60 * 1000;
+const unreachableFallbackUntil = new Map<string, number>();
+
+export function resetUnreachableFallbackCache(): void {
+  unreachableFallbackUntil.clear();
+}
+
+function shouldPreProbeCrossOriginFallback(
+  altBase: string,
+  loc: BrowserLocationLike | null = readCurrentBrowserLocation()
+): boolean {
+  if (!altBase) return false;
+  if (altBase === PRODUCTION_BACKEND_URL) return false;
+  if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(altBase)) return false;
+  if (!loc || !loc.host) return false;
+  const { origin } = getHostAndPort(loc);
+  if (origin && altBase.toLowerCase() === origin) return false;
+  return !isCombinedSelfHostedLocation(loc);
+}
+
+/**
+ * Checks whether an alternate cross-origin backend (such as an AI Studio Cloud Run URL)
+ * is publicly reachable with CORS without triggering a CORS preflight redirect error.
+ * Uses a simple GET /api/health request with redirect: "manual" and no custom headers.
+ */
+export async function probeCrossOriginFallbackReachable(
+  altBase: string,
+  opts?: { signal?: AbortSignal; windowLocation?: BrowserLocationLike | null }
+): Promise<boolean> {
+  const normalized = normalizeBackendBaseUrl(altBase);
+  if (!shouldPreProbeCrossOriginFallback(normalized, opts?.windowLocation)) {
+    return true;
+  }
+
+  const cachedUntil = unreachableFallbackUntil.get(normalized) ?? 0;
+  if (Date.now() < cachedUntil) {
+    return false;
+  }
+
+  const probeUrl = buildApiUrlForBase("/api/health", normalized);
+  try {
+    const res = await fetchWithTimeout(
+      probeUrl,
+      {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        redirect: "manual",
+        signal: opts?.signal
+      },
+      2500
+    );
+    if (!res || res.type === "opaqueredirect" || !res.ok) {
+      unreachableFallbackUntil.set(normalized, Date.now() + UNREACHABLE_FALLBACK_TTL_MS);
+      return false;
+    }
+    const body = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    if (body && body.ok === true) {
+      unreachableFallbackUntil.delete(normalized);
+      return true;
+    }
+    unreachableFallbackUntil.set(normalized, Date.now() + UNREACHABLE_FALLBACK_TTL_MS);
+    return false;
+  } catch (err) {
+    if (opts?.signal?.aborted) throw err;
+    unreachableFallbackUntil.set(normalized, Date.now() + UNREACHABLE_FALLBACK_TTL_MS);
+    return false;
+  }
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -394,8 +464,8 @@ async function fetchWithTimeout(
 }
 
 /**
- * Fetches an API path with smart wake-up retries and automatic failover to fallback server URLs
- * when Render (or primary) is sleeping, returning 502/503/504, or blocked by a transient gateway error.
+ * Fetches an API path with smart wake-up retries and automatic bidirectional failover
+ * between Render and reachable alternate backends when primary is sleeping or unavailable.
  */
 export async function fetchWithBackendResilience(
   pathOrUrl: string,
@@ -406,11 +476,12 @@ export async function fetchWithBackendResilience(
     return fetch(pathOrUrl, init);
   }
 
+  const activeFailover = getActiveFailoverBackendBase();
   const candidates = getBackendCandidateBaseUrls();
   const primaryBase = candidates[0] ?? "";
   const secondaryBases = opts.allowFallbackFailover !== false ? candidates.slice(1) : [];
   const retryDelays = opts.primaryRetryDelaysMs ?? [1800, 3200, 5000];
-  const timeoutMs = opts.attemptTimeoutMs ?? 12000;
+  const timeoutMs = opts.attemptTimeoutMs ?? 18000;
 
   let lastResponse: Response | null = null;
   let lastError: unknown = null;
@@ -431,21 +502,39 @@ export async function fetchWithBackendResilience(
     }
   };
 
-  // 1) Try primary server immediately
+  // 1) Try current primary (or currently latched failover server) immediately
   const immediate = await tryBaseOnce(primaryBase);
   if (immediate) return immediate;
 
-  // 2) If primary hit 502/503/504 or network error, check fallback candidate(s) right away
+  // If a previously latched failover server failed, clear failover immediately so we revert cleanly.
+  if (activeFailover !== null) {
+    setActiveFailoverBackendBase(null);
+  }
+
+  // 2) If primary failed/slept, try each reachable fallback candidate immediately
   for (const altBase of secondaryBases) {
+    if (init.signal?.aborted) break;
+    const reachable = await probeCrossOriginFallbackReachable(altBase, {
+      signal: init.signal ?? undefined
+    });
+    if (!reachable) continue;
+
     opts.onStatus?.("Primary server is waking up — trying fallback server...");
-    const altRes = await tryBaseOnce(altBase, Math.min(timeoutMs, 6000));
+    const altRes = await tryBaseOnce(altBase, Math.min(timeoutMs, 8000));
     if (altRes) {
-      setActiveFailoverBackendBase(altBase);
+      const canonicalDefault = resolveBackendBaseUrl({ activeFailoverBase: null });
+      if (altBase === canonicalDefault) {
+        setActiveFailoverBackendBase(null);
+      } else {
+        setActiveFailoverBackendBase(altBase);
+      }
       return altRes;
     }
   }
 
-  // 3) Continue waking/retrying primary server across Render cold-start window
+  // 3) Continue waking/retrying primary server (with cleared failover if Render is canonical)
+  const wakeTargetBase =
+    activeFailover !== null ? resolveBackendBaseUrl({ activeFailoverBase: null }) : primaryBase;
   for (let i = 0; i < retryDelays.length; i++) {
     const delayMs = retryDelays[i];
     opts.onStatus?.(
@@ -455,7 +544,7 @@ export async function fetchWithBackendResilience(
     if (init.signal?.aborted) {
       throw lastError instanceof Error ? lastError : new Error("Request aborted");
     }
-    const retryRes = await tryBaseOnce(primaryBase);
+    const retryRes = await tryBaseOnce(wakeTargetBase);
     if (retryRes) return retryRes;
   }
 

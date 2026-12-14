@@ -171,7 +171,19 @@ export function createCorsMiddleware() {
     const requestHost = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.split(",")[0]?.trim();
 
     if (isAllowedCorsOrigin(origin, configuredOrigins, requestHost)) {
-      callback(null, { origin: true, credentials: true });
+      callback(null, {
+        origin: true,
+        credentials: true,
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allowedHeaders: [
+          "Content-Type",
+          "Authorization",
+          "X-Request-Id",
+          "X-Assistant-Session"
+        ],
+        optionsSuccessStatus: 204,
+        maxAge: 86400
+      });
       return;
     }
 

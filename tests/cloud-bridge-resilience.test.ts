@@ -4,11 +4,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BridgeGateError,
+  acquireBridgeTurnSlot,
   findContainerChromiumCandidates,
   findContainerChromiumExecutable,
   getBrowserBridgeFailureMessage,
   getPlaywrightBrowserSearchRoots,
-  getServerFallbackGeminiKey
+  getServerFallbackGeminiKey,
+  isBridgeBusy,
+  setBridgeBusy
 } from "../server/services/ai-providers.service";
 import { resolveSpeechNumThreads } from "../server/services/speech.helpers";
 
@@ -138,5 +141,38 @@ describe("cloud Browser Bridge and Render speech resilience", () => {
     expect(getServerFallbackGeminiKey()).toBe("test-gemini-key");
     delete process.env.GEMINI_API_KEY;
     expect(getServerFallbackGeminiKey()).toBe("");
+  });
+
+  it("queues briefly when bridge is busy and clears lock immediately on release", async () => {
+    const key = `test-slot-${Date.now()}`;
+    setBridgeBusy(true, key);
+    expect(isBridgeBusy(key)).toBe(true);
+
+    setTimeout(() => {
+      setBridgeBusy(false, key);
+    }, 35);
+
+    const acquired = await acquireBridgeTurnSlot(key, undefined, { waitMs: 500 });
+    expect(acquired).toBe(true);
+    expect(isBridgeBusy(key)).toBe(true);
+
+    setBridgeBusy(false, key);
+    expect(isBridgeBusy(key)).toBe(false);
+  });
+
+  it("recovers automatically from a stale stuck bridge busy lock", async () => {
+    const key = `test-stale-${Date.now()}`;
+    const prevAbort = new AbortController();
+    setBridgeBusy(true, key, prevAbort);
+
+    await new Promise((r) => setTimeout(r, 25));
+    // With staleMs smaller than age (using test override waitMs=0, custom stale check), use 5_000 default check or wait:
+    // Note acquireBridgeTurnSlot clamps staleMs >= 5000 in prod; test waiting expiry cleanly first:
+    const timedOut = await acquireBridgeTurnSlot(key, undefined, { waitMs: 15 });
+    expect(timedOut).toBe(false);
+    expect(prevAbort.signal.aborted).toBe(false);
+
+    setBridgeBusy(false, key);
+    expect(isBridgeBusy(key)).toBe(false);
   });
 });

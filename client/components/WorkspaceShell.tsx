@@ -697,6 +697,7 @@ export function WorkspaceShell() {
         status?: { ready?: boolean };
       };
       if (res.ok && data?.status?.ready) {
+        prewarmRetryDoneRef.current = false;
         setBridgeReadyState("ready");
       } else {
         setBridgeReadyState("error");
@@ -705,7 +706,7 @@ export function WorkspaceShell() {
           if (prewarmRetryTimerRef.current) clearTimeout(prewarmRetryTimerRef.current);
           prewarmRetryTimerRef.current = setTimeout(() => {
             void triggerWorkspacePrewarm(true);
-          }, 1500);
+          }, 2000);
         }
       }
     } catch {
@@ -715,7 +716,7 @@ export function WorkspaceShell() {
         if (prewarmRetryTimerRef.current) clearTimeout(prewarmRetryTimerRef.current);
         prewarmRetryTimerRef.current = setTimeout(() => {
           void triggerWorkspacePrewarm(true);
-        }, 1500);
+        }, 2000);
       }
     } finally {
       prewarmInFlightRef.current = false;

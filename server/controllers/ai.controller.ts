@@ -3,6 +3,7 @@ import { PROVIDER_CATALOG, isValidProviderId, normalizeBrowserId } from "../shar
 import {
   DEFAULT_ATTACHMENT_PROMPT,
   DIRECT_VISION_PROVIDERS,
+  buildBridgeAttemptPlan,
   buildHistoryDisplayText,
   buildPromptSetupSnapshot,
   buildQuickRoundIdentityResponse,
@@ -24,6 +25,7 @@ import { incrementUserUsageRepo } from "../db/profile.repo";
 import { assertUsageTimerAllowsAi } from "../db/usage-timer.repo";
 import {
   BridgeGateError,
+  acquireBridgeTurnSlot,
   buildFinalPrompt,
   captureScreenshotForOcr,
   executeBrowserBridgeTurn,
@@ -35,7 +37,6 @@ import {
   getProviderPage,
   getProviderWindowSeedState,
   getServerFallbackGeminiKey,
-  isBridgeBusy,
   isHeadlessCloudEnv,
   isOcrBusy,
   markProviderWindowSeeded,
@@ -174,10 +175,6 @@ export async function openProviderController(req: Request, res: Response): Promi
 
   const sessionKey = resolveBridgeSessionKey({ userId: req.user?.userId });
 
-  if (isBridgeBusy(sessionKey)) {
-    throw new TooManyRequestsError("Wait for the current response before switching services.");
-  }
-
   const directApiMode = req.body?.directApiMode === true;
   if (directApiMode) {
     if (providerKey === "duckai") {
@@ -204,7 +201,11 @@ export async function openProviderController(req: Request, res: Response): Promi
     if (savedTpl?.preferredBrowser) requestedBrowser = savedTpl.preferredBrowser;
   }
 
-  setBridgeBusy(true, sessionKey);
+  const acquired = await acquireBridgeTurnSlot(sessionKey, undefined, { waitMs: 5000 });
+  if (!acquired) {
+    throw new TooManyRequestsError("Wait for the current response before switching services.");
+  }
+
   try {
     const assistant = await getProviderPage(providerKey, requestedBrowser, sessionKey);
     const meta = getBrowserConnectionMeta(sessionKey);
@@ -597,45 +598,42 @@ export async function chatStreamController(req: Request, res: Response): Promise
   }
 
   const sessionKey = streamSessionKey;
+  const acquired = await acquireBridgeTurnSlot(sessionKey, abortController.signal, {
+    waitMs: 10_000,
+    staleMs: 75_000,
+    turnAbortController: abortController
+  });
 
-  if (isBridgeBusy(sessionKey)) {
-    res.write(
-      `data: ${JSON.stringify({
-        type: "error",
-        error: "The AI service is currently busy. Please wait a moment."
-      })}\n\n`
-    );
-    res.end();
+  if (!acquired) {
+    if (!abortController.signal.aborted && !res.writableEnded) {
+      res.write(
+        `data: ${JSON.stringify({
+          type: "error",
+          error: "The AI service is currently busy. Please wait a moment."
+        })}\n\n`
+      );
+      res.end();
+    }
     return;
   }
 
-  setBridgeBusy(true, sessionKey);
   let lastBridgeError: unknown = null;
   try {
     const cloudMode = isHeadlessCloudEnv();
-    const rawFallbacks = getFallbackProviderOrder(providerKey, { directApiMode: false });
-    const prioritizedFallbacks = cloudMode
-      ? [
-          ...rawFallbacks.filter((p) => p === "deepai" || p === "chatgpt"),
-          ...rawFallbacks.filter((p) => p !== "deepai" && p !== "chatgpt")
-        ]
-      : rawFallbacks;
+    const effectiveAutoFallback =
+      autoFallbackEnabled || providerKey === "deepai" || (cloudMode && providerKey === "duckai");
+    const attemptPlan = buildBridgeAttemptPlan(providerKey, {
+      cloudMode,
+      autoFallbackEnabled: effectiveAutoFallback
+    });
 
-    const effectiveAutoFallback = autoFallbackEnabled || (cloudMode && providerKey === "duckai");
-    // Default execution always starts with DeepAI and silently falls back to ChatGPT then Gemini only if needed.
-    const candidates: ProviderId[] =
-      providerKey === "deepai"
-        ? ["deepai", "chatgpt", "gemini"]
-        : effectiveAutoFallback
-          ? [providerKey, ...prioritizedFallbacks.slice(0, 2)]
-          : [providerKey];
-
-    for (let i = 0; i < candidates.length; i++) {
+    for (let i = 0; i < attemptPlan.length; i++) {
       if (abortController.signal.aborted) break;
-      const candKey = candidates[i];
+      const step = attemptPlan[i];
+      const candKey = step.provider;
       const candProvider = PROVIDER_CATALOG[candKey];
       if (!candProvider) continue;
-      if (i > 0) {
+      if (i > 0 && !res.writableEnded) {
         res.write(
           `data: ${JSON.stringify({
             type: "info",
@@ -654,7 +652,10 @@ export async function chatStreamController(req: Request, res: Response): Promise
           abortController.signal,
           requestedBrowser,
           sessionKey,
-          { startFreshChat }
+          {
+            startFreshChat: step.forceNewTab ? false : startFreshChat,
+            forceNewTab: step.forceNewTab
+          }
         );
         markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);
         const cleanLastText = sanitizeAssistantIdentityText(lastText);
@@ -683,13 +684,15 @@ export async function chatStreamController(req: Request, res: Response): Promise
           err instanceof BridgeGateError ||
           Boolean((err as { isBridgeGate?: boolean } | null)?.isBridgeGate);
         if (isGate) {
-          logger.info("AI provider fallback triggered", {
+          logger.info("AI provider attempt fallback triggered", {
             provider: candProvider.name,
+            forceNewTab: step.forceNewTab,
             reason: err instanceof Error ? err.message : String(err)
           });
         } else {
           logger.warn("AI provider request failed", {
             provider: candProvider.name,
+            forceNewTab: step.forceNewTab,
             reason: err instanceof Error ? err.message : String(err)
           });
         }
@@ -910,24 +913,26 @@ export async function chatNonStreamController(req: Request, res: Response): Prom
     );
   } else {
     const sessionKey = nonStreamSessionKey;
-    if (isBridgeBusy(sessionKey)) {
+    const acquired = await acquireBridgeTurnSlot(sessionKey, undefined, {
+      waitMs: 10_000,
+      staleMs: 75_000
+    });
+    if (!acquired) {
       throw new TooManyRequestsError("The AI service is currently busy. Please wait a moment.");
     }
     const requestedBrowser: BrowserId = normalizeBrowserId(
       body.browser !== undefined ? body.browser : savedTpl.preferredBrowser
     );
     const cloudMode = isHeadlessCloudEnv();
-    const candidates: ProviderId[] =
-      providerKey === "deepai"
-        ? ["deepai", "chatgpt", "gemini"]
-        : cloudMode && providerKey === "duckai"
-          ? ["duckai", "deepai", "chatgpt"]
-          : [providerKey];
+    const attemptPlan = buildBridgeAttemptPlan(providerKey, {
+      cloudMode,
+      autoFallbackEnabled: providerKey === "deepai" || (cloudMode && providerKey === "duckai")
+    });
 
-    setBridgeBusy(true, sessionKey);
     let lastErr: unknown = null;
     try {
-      for (const candKey of candidates) {
+      for (const step of attemptPlan) {
+        const candKey = step.provider;
         try {
           const { prompt: promptForCand, startFreshChat } = buildVisionPrompt(candKey, false);
           fullAnswer = await executeBrowserBridgeTurn(
@@ -939,7 +944,10 @@ export async function chatNonStreamController(req: Request, res: Response): Prom
             undefined,
             requestedBrowser,
             sessionKey,
-            { startFreshChat }
+            {
+              startFreshChat: step.forceNewTab ? false : startFreshChat,
+              forceNewTab: step.forceNewTab
+            }
           );
           markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);
           lastErr = null;

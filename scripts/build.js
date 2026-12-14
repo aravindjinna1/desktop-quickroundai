@@ -49,6 +49,13 @@ runStep(
   SERVER_DIR
 );
 runStep(
+  "Playwright cloud browser check",
+  process.execPath,
+  [path.join(SERVER_DIR, "scripts", "ensure-playwright-browser.cjs")],
+  buildEnv,
+  SERVER_DIR
+);
+runStep(
   "Next.js production build",
   resolveLocalBin("next"),
   ["build"],

@@ -306,20 +306,24 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     });
     queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth-me" });
     if (typeof window !== "undefined") {
-      void fetch(apiUrl("/api/bridge/prewarm"), {
-        method: "POST",
-        keepalive: true,
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`
+      void fetchWithBackendResilience(
+        "/api/bridge/prewarm",
+        {
+          method: "POST",
+          keepalive: true,
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            provider: "deepai",
+            browser: "chrome",
+            directApiMode: false
+          })
         },
-        body: JSON.stringify({
-          provider: "deepai",
-          browser: "chrome",
-          directApiMode: false
-        })
-      }).catch(() => {});
+        { primaryRetryDelaysMs: [1200] }
+      ).catch(() => {});
     }
     router.replace("/workspace");
   }

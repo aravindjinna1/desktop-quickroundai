@@ -97,6 +97,9 @@ interface BridgeSessionState {
   pageReadyAt: Map<ProviderId, number>;
   providerWindowSeeds: Map<ProviderId, ProviderWindowSeedState>;
   busy: boolean;
+  busySince: number;
+  activeTurnAbort: AbortController | null;
+  busyWaiters: Array<() => void>;
   prewarmTask: Promise<BridgeRuntimeStatus> | null;
   switchLock: Promise<void>;
   lastUsedAt: number;
@@ -173,6 +176,9 @@ function createEmptySession(key: string): BridgeSessionState {
     pageReadyAt: new Map(),
     providerWindowSeeds: new Map(),
     busy: false,
+    busySince: 0,
+    activeTurnAbort: null,
+    busyWaiters: [],
     prewarmTask: null,
     switchLock: Promise.resolve(),
     lastUsedAt: Date.now(),
@@ -212,14 +218,118 @@ function getOrCreateSession(sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY): Br
   return existing;
 }
 
+const DEFAULT_BRIDGE_STALE_MS = 75_000;
+
 export function isBridgeBusy(sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY): boolean {
-  return Boolean(getSession(sessionKey)?.busy);
+  const session = getSession(sessionKey);
+  if (!session || !session.busy) return false;
+  if (session.busySince > 0 && Date.now() - session.busySince >= DEFAULT_BRIDGE_STALE_MS) {
+    return false;
+  }
+  return true;
 }
-export function setBridgeBusy(val: boolean, sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY): void {
+
+export function setBridgeBusy(
+  val: boolean,
+  sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
+  turnAbortController?: AbortController | null
+): void {
   const session = getOrCreateSession(sessionKey);
   session.busy = val;
   session.lastUsedAt = Date.now();
+  if (val) {
+    session.busySince = Date.now();
+    session.activeTurnAbort = turnAbortController ?? null;
+  } else {
+    session.busySince = 0;
+    session.activeTurnAbort = null;
+    const waiters = session.busyWaiters.splice(0);
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {}
+    }
+  }
 }
+
+export async function acquireBridgeTurnSlot(
+  sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
+  signal?: AbortSignal,
+  options: {
+    waitMs?: number;
+    staleMs?: number;
+    turnAbortController?: AbortController | null;
+  } = {}
+): Promise<boolean> {
+  const waitMs = Math.max(0, options.waitMs ?? 10_000);
+  const staleMs = Math.max(5_000, options.staleMs ?? DEFAULT_BRIDGE_STALE_MS);
+  const deadline = Date.now() + waitMs;
+
+  while (true) {
+    if (signal?.aborted) {
+      return false;
+    }
+
+    const session = getOrCreateSession(sessionKey);
+    if (!session.busy) {
+      setBridgeBusy(true, session.key, options.turnAbortController);
+      return true;
+    }
+
+    if (session.busySince > 0 && Date.now() - session.busySince >= staleMs) {
+      logger.warn("Recovering stale Browser Bridge lock", {
+        sessionKey: session.key,
+        ageMs: Date.now() - session.busySince
+      });
+      try {
+        session.activeTurnAbort?.abort();
+      } catch {}
+      setBridgeBusy(false, session.key);
+      setBridgeBusy(true, session.key, options.turnAbortController);
+      return true;
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return false;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        const idx = session.busyWaiters.indexOf(done);
+        if (idx >= 0) session.busyWaiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.min(remaining, 1000));
+      session.busyWaiters.push(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  abortMessage = "Request aborted."
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    throw new BridgeGateError(abortMessage);
+  }
+  return await Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      const onAbort = () => reject(new BridgeGateError(abortMessage));
+      signal.addEventListener("abort", onAbort, { once: true });
+    })
+  ]);
+}
+
 export function isOcrBusy(): boolean {
   return ocrBusy;
 }
@@ -822,10 +932,12 @@ export const PROVIDER_SELECTORS: Record<
       "#persistentChatbox",
       "textarea.chatbox",
       'textarea[placeholder*="Message AI Chat" i]',
+      'textarea[placeholder*="Chat with AI" i]',
+      'textarea[placeholder*="Ask" i]',
       "textarea"
     ],
-    send: ["#chatSubmitButton", 'button[aria-label*="Send" i]', 'button[type="submit"]'],
-    response: ".markdownContainer, .outputBox"
+    send: ["#chatSubmitButton", 'button[aria-label*="Send" i]', "button.send-button", 'button[type="submit"]'],
+    response: '.markdownContainer, .outputBox, [data-testid="assistant-message"]'
   },
   perplexity: {
     prompt: [
@@ -948,7 +1060,19 @@ async function launchSingleBrowserBackend(
 
     const launchArgs = [
       ...(cloudEnv
-        ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+        ? [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--mute-audio",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling"
+          ]
         : []),
       "--no-first-run",
       "--no-default-browser-check",
@@ -1238,6 +1362,33 @@ async function ensureBrowserBackend(targetBrowser: BrowserId): Promise<void> {
   return task;
 }
 
+const cloudTrimmedContexts = new WeakSet<BrowserContext>();
+const CLOUD_BLOCKED_AD_HOST_RE =
+  /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|amazon-adsystem\.com|criteo\.com|criteo\.net|pubmatic\.com|rubiconproject\.com|openx\.net|taboola\.com|outbrain\.com|scorecardresearch\.com|quantserve\.com|googletagmanager\.com|google-analytics\.com)$/i;
+
+async function installCloudContextResourceTrim(ctx: BrowserContext): Promise<void> {
+  if (!isHeadlessCloudEnv() || cloudTrimmedContexts.has(ctx)) return;
+  cloudTrimmedContexts.add(ctx);
+  await ctx
+    .route("**/*", (route) => {
+      try {
+        const req = route.request();
+        const type = req.resourceType();
+        if (type === "media" || type === "font") {
+          return route.abort();
+        }
+        const hostname = new URL(req.url()).hostname;
+        if (CLOUD_BLOCKED_AD_HOST_RE.test(hostname)) {
+          return route.abort();
+        }
+      } catch {
+        // Fall through
+      }
+      return route.continue();
+    })
+    .catch(() => {});
+}
+
 async function ensureSessionContext(
   session: BridgeSessionState,
   targetBrowser: BrowserId
@@ -1275,6 +1426,7 @@ async function ensureSessionContext(
     userAgent: getUserAgentForBrowser(targetBrowser),
     viewport: { width: 1280, height: 800 }
   });
+  await installCloudContextResourceTrim(isolatedContext);
   await isolatedContext
     .addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
@@ -1459,57 +1611,96 @@ async function getProviderPageLocked(
   providerKey: ProviderId,
   requestedBrowser?: BrowserId,
   sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
-  options: { startFreshChat?: boolean } = {}
+  options: { startFreshChat?: boolean; forceNewTab?: boolean; signal?: AbortSignal } = {}
 ): Promise<Page> {
   const targetBrowser = resolvePreferredBrowser(requestedBrowser);
   const provider = PROVIDER_CATALOG[providerKey];
   const selectors = PROVIDER_SELECTORS[providerKey];
   const session = getOrCreateSession(sessionKey);
   const silentBg = isHeadlessCloudEnv() || getAiBridgeHeadless();
+  const navTimeoutMs = isHeadlessCloudEnv() ? 22000 : 45000;
 
   session.lastError = null;
-  const activeContext = await ensureSessionContext(session, targetBrowser);
+  const activeContext = await raceWithAbort(
+    ensureSessionContext(session, targetBrowser),
+    options.signal
+  );
   session.activeProviderId = providerKey;
 
-  const targetPage = session.providerPages.get(providerKey);
-  if (targetPage && !targetPage.isClosed() && targetPage.url().startsWith(provider.origin)) {
-    session.activePage = targetPage;
-    if (!silentBg) {
-      await session.activePage.bringToFront().catch(() => {});
+  if (options.forceNewTab) {
+    const prevPage = session.providerPages.get(providerKey);
+    session.providerPages.delete(providerKey);
+    session.pageReadyAt.delete(providerKey);
+    session.providerWindowSeeds.delete(providerKey);
+    if (session.activePage === prevPage) {
+      session.activePage = null;
     }
-    if (options.startFreshChat) {
-      session.providerWindowSeeds.delete(providerKey);
-      session.pageReadyAt.delete(providerKey);
-      await startFreshProviderChat(session.activePage, providerKey);
-      await prepareProviderPageReady(session.activePage, providerKey, session);
-      return session.activePage;
+    if (prevPage && !prevPage.isClosed()) {
+      await prevPage.close().catch(() => {});
     }
-    const readyFast = await isPromptReadyFast(session.activePage, selectors.prompt);
-    if (readyFast) {
-      await installDomHelpers(session.activePage);
-      session.pageReadyAt.set(providerKey, Date.now());
-      return session.activePage;
-    }
-
-    const gate = await detectImmediateDomGate(session.activePage, providerKey);
-    if (!gate) {
-      session.providerWindowSeeds.delete(providerKey);
-      await session.activePage
-        .goto(provider.url, { waitUntil: "domcontentloaded", timeout: 45000 })
-        .catch(() => {});
-      if (!(await isPromptReadyFast(session.activePage, selectors.prompt))) {
-        const earlyGate = await detectImmediateDomGate(session.activePage, providerKey);
-        if (!earlyGate) {
-          await session.activePage
-            .locator(selectors.prompt.join(", "))
-            .first()
-            .waitFor({ state: "visible", timeout: 6000 })
-            .catch(() => {});
-        }
+  } else {
+    const targetPage = session.providerPages.get(providerKey);
+    if (targetPage && !targetPage.isClosed() && targetPage.url().startsWith(provider.origin)) {
+      session.activePage = targetPage;
+      if (!silentBg) {
+        await session.activePage.bringToFront().catch(() => {});
       }
-      await prepareProviderPageReady(session.activePage, providerKey, session);
+      if (options.startFreshChat) {
+        session.providerWindowSeeds.delete(providerKey);
+        session.pageReadyAt.delete(providerKey);
+        await raceWithAbort(startFreshProviderChat(session.activePage, providerKey), options.signal);
+        await raceWithAbort(
+          prepareProviderPageReady(session.activePage, providerKey, session),
+          options.signal
+        );
+        return session.activePage;
+      }
+      const readyFast = await isPromptReadyFast(session.activePage, selectors.prompt);
+      if (readyFast) {
+        await installDomHelpers(session.activePage);
+        session.pageReadyAt.set(providerKey, Date.now());
+        return session.activePage;
+      }
+
+      const gate = await detectImmediateDomGate(session.activePage, providerKey);
+      if (!gate) {
+        session.providerWindowSeeds.delete(providerKey);
+        await raceWithAbort(
+          session.activePage
+            .goto(provider.url, { waitUntil: "domcontentloaded", timeout: navTimeoutMs })
+            .catch(() => {}),
+          options.signal
+        );
+        if (!(await isPromptReadyFast(session.activePage, selectors.prompt))) {
+          const earlyGate = await detectImmediateDomGate(session.activePage, providerKey);
+          if (!earlyGate) {
+            await raceWithAbort(
+              session.activePage
+                .locator(selectors.prompt.join(", "))
+                .first()
+                .waitFor({ state: "visible", timeout: 6000 })
+                .catch(() => {}),
+              options.signal
+            );
+          }
+        }
+        await prepareProviderPageReady(session.activePage, providerKey, session);
+      }
+      return session.activePage;
     }
-    return session.activePage;
+  }
+
+  // On memory-constrained cloud containers, close idle non-target provider pages when opening a fresh tab
+  if (isHeadlessCloudEnv()) {
+    for (const [otherPid, otherPage] of Array.from(session.providerPages.entries())) {
+      if (otherPid === providerKey) continue;
+      if (session.providerPages.size >= 2 && !otherPage.isClosed()) {
+        session.providerPages.delete(otherPid);
+        session.pageReadyAt.delete(otherPid);
+        session.providerWindowSeeds.delete(otherPid);
+        await otherPage.close().catch(() => {});
+      }
+    }
   }
 
   const claimedPages = collectClaimedPagesInContext(activeContext, session, providerKey);
@@ -1523,7 +1714,7 @@ async function getProviderPageLocked(
     })),
     provider.origin,
     {
-      allowExistingOrigin: !session.ownsContext,
+      allowExistingOrigin: !options.forceNewTab && !session.ownsContext,
       closeExtraBlankPages: browserConnectionMode !== "cdp"
     }
   );
@@ -1534,7 +1725,7 @@ async function getProviderPageLocked(
       ? Promise.allSettled(plan.blankPagesToClose.map((p) => p.close().catch(() => {})))
       : null;
 
-  if (plan.action === "reuse-origin" && plan.page) {
+  if (!options.forceNewTab && plan.action === "reuse-origin" && plan.page) {
     session.activePage = plan.page;
     session.providerPages.set(providerKey, plan.page);
     attachProviderPageCloseListener(session, providerKey, plan.page);
@@ -1543,19 +1734,22 @@ async function getProviderPageLocked(
     }
     if (options.startFreshChat) {
       session.providerWindowSeeds.delete(providerKey);
-      await startFreshProviderChat(session.activePage, providerKey);
+      await raceWithAbort(startFreshProviderChat(session.activePage, providerKey), options.signal);
     }
     if (closeExtraBlanksTask) await closeExtraBlanksTask;
-    await prepareProviderPageReady(session.activePage, providerKey, session);
+    await raceWithAbort(
+      prepareProviderPageReady(session.activePage, providerKey, session),
+      options.signal
+    );
     return session.activePage;
   }
 
-  if (plan.action === "reuse-blank" && plan.page) {
+  if (!options.forceNewTab && plan.action === "reuse-blank" && plan.page) {
     session.activePage = plan.page;
     session.providerPages.set(providerKey, plan.page);
     attachProviderPageCloseListener(session, providerKey, plan.page);
   } else {
-    const page = await activeContext.newPage();
+    const page = await raceWithAbort(activeContext.newPage(), options.signal);
     attachProviderPageCloseListener(session, providerKey, page);
     session.activePage = page;
     session.providerPages.set(providerKey, page);
@@ -1567,18 +1761,24 @@ async function getProviderPageLocked(
 
   // Strict Selected-Tool Isolation: navigate ONLY to the exact provider URL on the single active tab
   session.providerWindowSeeds.delete(providerKey);
-  await session.activePage.goto(provider.url, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await raceWithAbort(
+    session.activePage.goto(provider.url, { waitUntil: "domcontentloaded", timeout: navTimeoutMs }),
+    options.signal
+  );
   if (closeExtraBlanksTask) {
     await closeExtraBlanksTask;
   }
   if (!(await isPromptReadyFast(session.activePage, selectors.prompt))) {
     const earlyGate = await detectImmediateDomGate(session.activePage, providerKey);
     if (!earlyGate) {
-      await session.activePage
-        .locator(selectors.prompt.join(", "))
-        .first()
-        .waitFor({ state: "visible", timeout: 6000 })
-        .catch(() => {});
+      await raceWithAbort(
+        session.activePage
+          .locator(selectors.prompt.join(", "))
+          .first()
+          .waitFor({ state: "visible", timeout: 6000 })
+          .catch(() => {}),
+        options.signal
+      );
     }
   }
 
@@ -1590,7 +1790,7 @@ export async function getProviderPage(
   providerKey: ProviderId,
   requestedBrowser?: BrowserId,
   sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
-  options: { startFreshChat?: boolean } = {}
+  options: { startFreshChat?: boolean; forceNewTab?: boolean; signal?: AbortSignal } = {}
 ): Promise<Page> {
   const session = getOrCreateSession(sessionKey);
   const task = session.switchLock.then(
@@ -1619,14 +1819,34 @@ export async function prewarmBrowserBridge(
       return getBridgeRuntimeStatus(session.key);
     }
     try {
-      const page = await getProviderPage(providerKey, requestedBrowser, session.key);
       const selectors = PROVIDER_SELECTORS[providerKey];
-      const hasPrompt = isPrewarmedPageFresh(session.pageReadyAt.get(providerKey))
-        ? true
-        : Boolean(await findPromptInput(page, selectors.prompt));
-      if (hasPrompt) {
-        session.pageReadyAt.set(providerKey, Date.now());
+      let hasPrompt = false;
+      let lastWarmErr: unknown = null;
+
+      // For DeepAI, if tab #1 is blocked or fails readiness, immediately self-heal with a fresh tab #2.
+      const forceNewTabAttempts = providerKey === "deepai" ? [false, true] : [false];
+      for (const forceNewTab of forceNewTabAttempts) {
+        try {
+          const page = await getProviderPage(providerKey, requestedBrowser, session.key, {
+            forceNewTab
+          });
+          hasPrompt = isPrewarmedPageFresh(session.pageReadyAt.get(providerKey))
+            ? true
+            : Boolean(await findPromptInput(page, selectors.prompt));
+          if (hasPrompt) {
+            session.pageReadyAt.set(providerKey, Date.now());
+            lastWarmErr = null;
+            break;
+          }
+        } catch (attemptErr) {
+          lastWarmErr = attemptErr;
+        }
       }
+
+      if (!hasPrompt && lastWarmErr) {
+        throw lastWarmErr;
+      }
+
       session.lastError = hasPrompt
         ? null
         : `${PROVIDER_CATALOG[providerKey].name} may need one-time sign-in or verification in this browser.`;
@@ -2569,13 +2789,27 @@ export async function executeBrowserBridgeTurn(
   signal?: AbortSignal,
   requestedBrowser?: BrowserId,
   sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
-  options: { startFreshChat?: boolean } = {}
+  options: { startFreshChat?: boolean; forceNewTab?: boolean; firstTokenTimeoutMs?: number } = {}
 ): Promise<string> {
+  if (signal?.aborted) {
+    throw new BridgeGateError("Request cancelled.");
+  }
   const provider = PROVIDER_CATALOG[providerKey];
   const selectors = PROVIDER_SELECTORS[providerKey];
   const session = getOrCreateSession(sessionKey);
-  const wasFreshlyWarmed = !options.startFreshChat && isPrewarmedPageFresh(session.pageReadyAt.get(providerKey));
-  const assistant = await getProviderPage(providerKey, requestedBrowser, session.key, options);
+  const wasFreshlyWarmed =
+    !options.startFreshChat &&
+    !options.forceNewTab &&
+    isPrewarmedPageFresh(session.pageReadyAt.get(providerKey));
+  const assistant = await getProviderPage(providerKey, requestedBrowser, session.key, {
+    startFreshChat: options.startFreshChat,
+    forceNewTab: options.forceNewTab,
+    signal
+  });
+
+  if (signal?.aborted) {
+    throw new BridgeGateError("Request cancelled.");
+  }
 
   if (!wasFreshlyWarmed) {
     await dismissProviderPopupsFast(assistant, providerKey);
@@ -2700,7 +2934,8 @@ export async function executeBrowserBridgeTurn(
     let stableCount = 0;
     let firstDomErrorAt: number | null = null;
     const startTime = Date.now();
-    const firstTokenTimeoutMs = 22000;
+    const firstTokenTimeoutMs =
+      options.firstTokenTimeoutMs ?? (isHeadlessCloudEnv() ? 16000 : 20000);
     const totalTimeoutMs = 75000;
 
     while (Date.now() - startTime < totalTimeoutMs) {

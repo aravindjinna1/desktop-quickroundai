@@ -8,23 +8,22 @@ import {
   sanitizeHomeAssistantText,
   type HomeAssistantMessageInput
 } from "../shared/assistant-knowledge";
-import { buildPromptSetupSnapshot } from "../shared/interview-helpers";
+import { buildBridgeAttemptPlan, buildPromptSetupSnapshot } from "../shared/interview-helpers";
 import { resolveBridgeSessionKey } from "../shared/bridge-warmup";
 import {
   BridgeGateError,
+  acquireBridgeTurnSlot,
   executeBrowserBridgeTurn,
   getBrowserBridgeFailureMessage,
   getProviderWindowSeedState,
   getServerFallbackGeminiKey,
-  isBridgeBusy,
+  isHeadlessCloudEnv,
   markProviderWindowSeeded,
   prewarmBrowserBridge,
   runDirectApiProvider,
   setBridgeBusy
 } from "../services/ai-providers.service";
 import { logger } from "../utils/logger";
-
-const ASSISTANT_BRIDGE_PRIORITY: readonly ProviderId[] = ["deepai", "chatgpt", "gemini"];
 
 function resolveAssistantSessionKey(req: Request): string {
   const bodySession =
@@ -117,28 +116,39 @@ export async function homeAssistantChatController(req: Request, res: Response): 
   }
 
   const sessionKey = resolveAssistantSessionKey(req);
+  const acquired = await acquireBridgeTurnSlot(sessionKey, abortController.signal, {
+    waitMs: 8000,
+    staleMs: 75_000,
+    turnAbortController: abortController
+  });
 
-  if (isBridgeBusy(sessionKey)) {
-    res.write(
-      `data: ${JSON.stringify({
-        type: "error",
-        error: "QuickRound AI Assistant is finishing another answer. Please try again in a moment."
-      })}\n\n`
-    );
-    res.end();
+  if (!acquired) {
+    if (!abortController.signal.aborted && !res.writableEnded) {
+      res.write(
+        `data: ${JSON.stringify({
+          type: "error",
+          error: "QuickRound AI Assistant is finishing another answer. Please try again in a moment."
+        })}\n\n`
+      );
+      res.end();
+    }
     return;
   }
 
   const homeChatKey = `${sessionKey}:${rawMessages[0]?.text?.trim().slice(0, 80) || "home"}`;
   const sseProxy = createSanitizingSseResProxy(res);
   let includesFullContext = rawMessages.filter((m) => m.role === "user").length <= 1;
+  const attemptPlan = buildBridgeAttemptPlan("deepai", {
+    cloudMode: isHeadlessCloudEnv(),
+    autoFallbackEnabled: true
+  });
 
-  setBridgeBusy(true, sessionKey);
   let lastErr: unknown = null;
   try {
-    for (let i = 0; i < ASSISTANT_BRIDGE_PRIORITY.length; i++) {
+    for (let i = 0; i < attemptPlan.length; i++) {
       if (abortController.signal.aborted) break;
-      const candKey = ASSISTANT_BRIDGE_PRIORITY[i];
+      const step = attemptPlan[i];
+      const candKey = step.provider;
       const candProvider = PROVIDER_CATALOG[candKey];
       if (!candProvider) continue;
 
@@ -153,8 +163,10 @@ export async function homeAssistantChatController(req: Request, res: Response): 
 
       try {
         const seed = getProviderWindowSeedState(sessionKey, candKey);
-        const windowSeeded = Boolean(seed && seed.chatId === homeChatKey && !includesFullContext);
-        const startFreshChat = Boolean(seed && (seed.chatId !== homeChatKey || includesFullContext));
+        const windowSeeded =
+          !step.forceNewTab && Boolean(seed && seed.chatId === homeChatKey && !includesFullContext);
+        const startFreshChat =
+          !step.forceNewTab && Boolean(seed && (seed.chatId !== homeChatKey || includesFullContext));
         const built = buildHomeAssistantPrompt(rawMessages, { windowSeeded });
         includesFullContext = built.includesFullContext;
 
@@ -167,7 +179,7 @@ export async function homeAssistantChatController(req: Request, res: Response): 
           abortController.signal,
           "chrome",
           sessionKey,
-          { startFreshChat }
+          { startFreshChat, forceNewTab: step.forceNewTab }
         );
         markProviderWindowSeeded(sessionKey, candKey, homeChatKey, buildPromptSetupSnapshot({ interviewMode: false }));
         const cleanLastText = sanitizeHomeAssistantText(lastText);
@@ -190,6 +202,7 @@ export async function homeAssistantChatController(req: Request, res: Response): 
           Boolean((err as { isBridgeGate?: boolean } | null)?.isBridgeGate);
         logger[isGate ? "info" : "warn"]("Home assistant fallback triggered", {
           provider: candProvider.name,
+          forceNewTab: step.forceNewTab,
           reason: err instanceof Error ? err.message : String(err)
         });
       }

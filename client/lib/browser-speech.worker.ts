@@ -123,17 +123,44 @@ async function resilientBrowserFetch(
   throw lastError instanceof Error ? lastError : new Error("Failed to fetch speech model asset.");
 }
 
-async function detectWebGpuSupport(): Promise<boolean> {
+let webGpuAdapterPatched = false;
+
+function patchWorkerWebGpuPowerPreference(): void {
+  if (webGpuAdapterPatched) return;
+  webGpuAdapterPatched = true;
   try {
     const nav = navigator as unknown as {
       gpu?: {
-        requestAdapter?: (opts?: { powerPreference?: string }) => Promise<unknown>;
+        requestAdapter?: (opts?: Record<string, unknown>) => Promise<unknown>;
+      };
+    };
+    const gpu = nav?.gpu;
+    if (!gpu || typeof gpu.requestAdapter !== "function") return;
+    const origRequestAdapter = gpu.requestAdapter.bind(gpu);
+    gpu.requestAdapter = (opts?: Record<string, unknown>) => {
+      if (opts && typeof opts === "object" && "powerPreference" in opts) {
+        const { powerPreference: _ignored, ...rest } = opts;
+        return Object.keys(rest).length > 0 ? origRequestAdapter(rest) : origRequestAdapter();
+      }
+      return origRequestAdapter(opts);
+    };
+  } catch {
+    // Non-fatal if navigator.gpu is non-configurable
+  }
+}
+
+async function detectWebGpuSupport(): Promise<boolean> {
+  try {
+    patchWorkerWebGpuPowerPreference();
+    const nav = navigator as unknown as {
+      gpu?: {
+        requestAdapter?: () => Promise<unknown>;
       };
     };
     if (!nav?.gpu || typeof nav.gpu.requestAdapter !== "function") {
       return false;
     }
-    const adapter = await nav.gpu.requestAdapter({ powerPreference: "high-performance" });
+    const adapter = await nav.gpu.requestAdapter();
     return Boolean(adapter);
   } catch {
     return false;
@@ -184,6 +211,7 @@ async function ensureBrowserPipeline(): Promise<ActivePipelineState> {
 
   activePipelinePromise = (async () => {
     try {
+      patchWorkerWebGpuPowerPreference();
       const transformers = await import("@huggingface/transformers");
       transformers.env.allowLocalModels = false;
       transformers.env.allowRemoteModels = true;
@@ -191,11 +219,16 @@ async function ensureBrowserPipeline(): Promise<ActivePipelineState> {
       transformers.env.useWasmCache = true;
       transformers.env.fetch = resilientBrowserFetch as typeof transformers.env.fetch;
 
-      const onnxWasm = (
-        transformers.env.backends?.onnx as
-          | { wasm?: { proxy?: boolean; numThreads?: number } }
-          | undefined
-      )?.wasm;
+      const onnxEnv = transformers.env.backends?.onnx as
+        | {
+            wasm?: { proxy?: boolean; numThreads?: number };
+            webgpu?: { powerPreference?: string };
+          }
+        | undefined;
+      const onnxWasm = onnxEnv?.wasm;
+      if (onnxEnv?.webgpu && "powerPreference" in onnxEnv.webgpu) {
+        onnxEnv.webgpu.powerPreference = undefined;
+      }
       const isolated =
         typeof globalThis.crossOriginIsolated === "boolean" && globalThis.crossOriginIsolated;
       const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 2 : 2;

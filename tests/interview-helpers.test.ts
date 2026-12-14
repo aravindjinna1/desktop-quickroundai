@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildBridgeAttemptPlan,
   buildConversationContextBlock,
   buildHistoryDisplayText,
   buildMockQuizPromptFromBookmarks,
@@ -69,6 +70,28 @@ describe("shared/interview-helpers", () => {
     const bridgeOrder = getFallbackProviderOrder("deepai", { directApiMode: false });
     expect(bridgeOrder).not.toContain("deepai");
     expect(bridgeOrder[0]).toBe("gemini");
+
+    const deepAiCloudPlan = buildBridgeAttemptPlan("deepai", {
+      cloudMode: true,
+      autoFallbackEnabled: true
+    });
+    expect(deepAiCloudPlan.slice(0, 2)).toEqual([
+      { provider: "deepai", forceNewTab: false },
+      { provider: "deepai", forceNewTab: true }
+    ]);
+    expect(deepAiCloudPlan.slice(2).map((s) => s.provider)).toEqual([
+      "chatgpt",
+      "duckai",
+      "gemini"
+    ]);
+
+    const duckCloudPlan = buildBridgeAttemptPlan("duckai", {
+      cloudMode: true,
+      autoFallbackEnabled: true
+    });
+    expect(duckCloudPlan[0]).toEqual({ provider: "duckai", forceNewTab: false });
+    expect(duckCloudPlan[1]).toEqual({ provider: "deepai", forceNewTab: false });
+    expect(duckCloudPlan[2]).toEqual({ provider: "deepai", forceNewTab: true });
   });
 
   it("normalizes image & text attachments with deduplication", () => {

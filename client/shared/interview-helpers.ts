@@ -434,6 +434,61 @@ export function getFallbackProviderOrder(
   return bridgeOrder.filter((p) => p !== primary);
 }
 
+export interface BridgeAttemptStep {
+  provider: ProviderId;
+  forceNewTab: boolean;
+}
+
+/**
+ * Builds the ordered Browser Bridge execution plan.
+ * Always prioritizes DeepAI first — and if the active DeepAI tab fails,
+ * opens a fresh second DeepAI tab BEFORE falling back to other providers.
+ */
+export function buildBridgeAttemptPlan(
+  primaryProvider: ProviderId,
+  options: { cloudMode?: boolean; autoFallbackEnabled?: boolean } = {}
+): BridgeAttemptStep[] {
+  const cloudMode = Boolean(options.cloudMode);
+  const autoFallbackEnabled = options.autoFallbackEnabled !== false;
+
+  if (primaryProvider === "deepai") {
+    const fallbackProviders: ProviderId[] = cloudMode
+      ? ["chatgpt", "duckai", "gemini"]
+      : ["chatgpt", "gemini", "duckai"];
+    return [
+      { provider: "deepai", forceNewTab: false },
+      { provider: "deepai", forceNewTab: true },
+      ...fallbackProviders.map((provider) => ({ provider, forceNewTab: false }))
+    ];
+  }
+
+  const steps: BridgeAttemptStep[] = [{ provider: primaryProvider, forceNewTab: false }];
+  const shouldFallback = autoFallbackEnabled || (cloudMode && primaryProvider === "duckai");
+  if (!shouldFallback) {
+    return steps;
+  }
+
+  const rawFallbacks = getFallbackProviderOrder(primaryProvider, { directApiMode: false });
+  const prioritized = cloudMode
+    ? [
+        ...rawFallbacks.filter((p) => p === "deepai" || p === "chatgpt" || p === "duckai"),
+        ...rawFallbacks.filter((p) => p !== "deepai" && p !== "chatgpt" && p !== "duckai")
+      ]
+    : rawFallbacks;
+
+  let addedFallbacks = 0;
+  for (const fallback of prioritized) {
+    if (addedFallbacks >= 3) break;
+    steps.push({ provider: fallback, forceNewTab: false });
+    if (fallback === "deepai") {
+      steps.push({ provider: "deepai", forceNewTab: true });
+    }
+    addedFallbacks += 1;
+  }
+
+  return steps;
+}
+
 export function buildMockQuizPromptFromBookmarks(
   bookmarks: Pick<BookmarkItem, "question" | "topic">[] = [],
   profile: Partial<InterviewProfile> = {}

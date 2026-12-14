@@ -76,7 +76,7 @@ async function tryRefreshAccessToken(): Promise<{ token: string; user: PublicUse
           method: "POST",
           credentials: "include"
         },
-        { primaryRetryDelaysMs: [1200] }
+        { primaryRetryDelaysMs: [1500, 3000] }
       );
       if (!res.ok) return null;
       const data = (await res.json().catch(() => ({}))) as {
@@ -139,7 +139,7 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
       headers: buildHeaders(),
       credentials: "include"
     },
-    { primaryRetryDelaysMs: [1200] }
+    { primaryRetryDelaysMs: [1500, 3000, 4500] }
   );
 
   if (
@@ -158,7 +158,7 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
           headers: buildHeaders(refreshed.token),
           credentials: "include"
         },
-        { primaryRetryDelaysMs: [1200] }
+        { primaryRetryDelaysMs: [1500, 3000] }
       );
     } else {
       clearAuthStorage();

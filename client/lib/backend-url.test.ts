@@ -10,6 +10,8 @@ import {
   getBackendCandidateBaseUrls,
   isCombinedSelfHostedLocation,
   normalizeBackendBaseUrl,
+  probeCrossOriginFallbackReachable,
+  resetUnreachableFallbackCache,
   resolveBackendBaseUrl,
   resolveFallbackBackendBaseUrl,
   wsUrl
@@ -263,6 +265,54 @@ test("fetchWithBackendResilience retries 502 wake-up responses and recovers with
     assert.equal(calls >= 3, true);
     assert.equal(statuses.length >= 1, true);
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("probeCrossOriginFallbackReachable skips redirecting AI Studio proxies from Vercel without CORS preflight failures", async () => {
+  resetUnreachableFallbackCache();
+  const originalFetch = globalThis.fetch;
+  let healthCalls = 0;
+
+  globalThis.fetch = (async () => {
+    healthCalls += 1;
+    // Simulate a 302 IAP redirect under redirect: "manual" (opaqueredirect)
+    return {
+      ok: false,
+      status: 0,
+      type: "opaqueredirect",
+      json: async () => ({})
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  try {
+    const vercelLoc = { protocol: "https:", host: "asleai-3.vercel.app" };
+    // Render itself skips pre-probe (always valid primary/fallback)
+    assert.equal(
+      await probeCrossOriginFallbackReachable(PRODUCTION_BACKEND_URL, { windowLocation: vercelLoc }),
+      true
+    );
+    assert.equal(healthCalls, 0);
+
+    // Redirecting AI Studio dev proxy returns false and gets cached
+    assert.equal(
+      await probeCrossOriginFallbackReachable(AI_STUDIO_DEV_BACKEND_URL, {
+        windowLocation: vercelLoc
+      }),
+      false
+    );
+    assert.equal(healthCalls, 1);
+
+    // Second check hits cache without re-fetching
+    assert.equal(
+      await probeCrossOriginFallbackReachable(AI_STUDIO_DEV_BACKEND_URL, {
+        windowLocation: vercelLoc
+      }),
+      false
+    );
+    assert.equal(healthCalls, 1);
+  } finally {
+    resetUnreachableFallbackCache();
     globalThis.fetch = originalFetch;
   }
 });
