@@ -380,14 +380,18 @@ export function buildTurnPrompt(
     return deltas.length ? [...deltas, screenEnriched].join("\n\n") : screenEnriched;
   }
 
-  // First turn / new chat / unseeded window / stateless API: send full simplified setup once.
+  // First turn / new chat / unseeded window / stateless API: place the actual question FIRST
+  // and keep formatting + identity rules after it so models answer directly on Turn 1
+  // instead of replying with a setup acknowledgement ("I'm ready/happy to assist...").
   const contextBlock =
     options.contextWindowEnabled !== false
       ? buildConversationContextBlock(options.recentMessages || [], 2, 1200)
       : "";
 
   if (!currentSetup.interviewMode) {
-    return [ASSISTANT_IDENTITY_RULE, contextBlock, screenEnriched].filter(Boolean).join("\n\n");
+    return [`Question:\n${screenEnriched}`, contextBlock, ASSISTANT_IDENTITY_RULE]
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   const profileBlock = buildPersonalizedProfileBlock(profile);
@@ -396,25 +400,25 @@ export function buildTurnPrompt(
 
   if (hasScreenGuidelines) {
     return [
-      ASSISTANT_IDENTITY_RULE,
       screenEnriched,
       profileBlock,
       resumeJdBlock,
       contextBlock,
-      teleprompterBlock
+      teleprompterBlock,
+      ASSISTANT_IDENTITY_RULE
     ]
       .filter(Boolean)
       .join("\n\n");
   }
 
   return [
-    ASSISTANT_IDENTITY_RULE,
+    `Question:\n${screenEnriched}`,
     template,
     profileBlock,
     resumeJdBlock,
     teleprompterBlock,
     contextBlock,
-    `Question:\n${screenEnriched}`
+    ASSISTANT_IDENTITY_RULE
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -671,6 +675,41 @@ export function sanitizeAssistantIdentityText(text: string): string {
     out = out.replace(pattern, replacement);
   }
   return out;
+}
+
+const PURE_GREETING_QUESTION_RE =
+  /^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|yo|sup)[\s!?.]*$/i;
+
+const NON_ANSWER_GREETING_PREFIX_RE =
+  /^(?:sure[!.,\s]+|of\s+course[!.,\s]+|certainly[!.,\s]+)?(?:i['’]?m|i\s+am)\s+(?:happy|ready|glad|here)\s+to\s+(?:assist|help)/i;
+
+const NON_ANSWER_GREETING_FULL_RE =
+  /^(?:(?:sure|of\s+course|certainly)[!.,\s]+)?(?:(?:i['’]?m|i\s+am)\s+(?:happy|ready|glad|here)\s+to\s+(?:assist|help)|how\s+can\s+i\s+(?:help|assist)\s+you|what(?:'s|’s|\s+is)\s+on\s+your\s+mind|what\s+would\s+you\s+like\s+to\s+(?:talk\s+about|discuss|ask)|please\s+(?:go\s+ahead|share\s+your\s+question))/i;
+
+function extractCoreQuestionForGreetingCheck(questionText: string): string {
+  const raw = String(questionText || "").trim();
+  const qMatch = raw.match(/(?:^|\n)(?:Question:|\[VISITOR QUESTION\]|\[VISITOR FOLLOW-UP QUESTION\])\s*\n([^\n]+)/i);
+  if (qMatch?.[1]) return qMatch[1].trim();
+  return raw.split(/\n\s*\n/)[0]?.trim() || raw;
+}
+
+export function couldBeGreetingNonAnswerPrefix(
+  partialText: string,
+  questionText: string
+): boolean {
+  const cleanQ = extractCoreQuestionForGreetingCheck(questionText);
+  if (!cleanQ || PURE_GREETING_QUESTION_RE.test(cleanQ)) return false;
+  const clean = String(partialText || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length >= 160 || /```|^#{1,3}\s/m.test(clean)) return false;
+  return NON_ANSWER_GREETING_PREFIX_RE.test(clean) || /^how\s+can\s+i\s+(?:help|assist)/i.test(clean);
+}
+
+export function isGreetingNonAnswer(answerText: string, questionText: string): boolean {
+  const cleanQ = extractCoreQuestionForGreetingCheck(questionText);
+  if (!cleanQ || PURE_GREETING_QUESTION_RE.test(cleanQ)) return false;
+  const cleanA = String(answerText || "").replace(/\s+/g, " ").trim();
+  if (!cleanA || cleanA.length > 220 || /```|^#{1,3}\s/m.test(cleanA)) return false;
+  return NON_ANSWER_GREETING_FULL_RE.test(cleanA);
 }
 
 export function isDirectIdentityQuestion(rawQuestion: string): boolean {

@@ -170,6 +170,15 @@ export async function homeAssistantChatController(req: Request, res: Response): 
         const built = buildHomeAssistantPrompt(rawMessages, { windowSeeded });
         includesFullContext = built.includesFullContext;
 
+        const isLastAttempt = i === attemptPlan.length - 1;
+        const cloudMode = isHeadlessCloudEnv();
+        const firstTokenTimeoutMs = isLastAttempt
+          ? cloudMode
+            ? 15000
+            : 20000
+          : cloudMode
+            ? 9000
+            : 11000;
         const lastText = await executeBrowserBridgeTurn(
           candKey,
           built.prompt,
@@ -179,7 +188,7 @@ export async function homeAssistantChatController(req: Request, res: Response): 
           abortController.signal,
           "chrome",
           sessionKey,
-          { startFreshChat, forceNewTab: step.forceNewTab }
+          { startFreshChat, forceNewTab: step.forceNewTab, firstTokenTimeoutMs }
         );
         markProviderWindowSeeded(sessionKey, candKey, homeChatKey, buildPromptSetupSnapshot({ interviewMode: false }));
         const cleanLastText = sanitizeHomeAssistantText(lastText);

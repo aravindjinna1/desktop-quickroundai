@@ -118,6 +118,26 @@ test("isDefaultInterviewTemplate recognizes both current and legacy verbose Deep
   assert.ok(ASSISTANT_IDENTITY_RULE.includes("QuickRound AI LLM"));
 });
 
+test("first turn places the actual question before template and identity rules", () => {
+  const prompt = buildTurnPrompt("What is react", {
+    interviewMode: true,
+    answerStyle: "deep_technical",
+    windowSeeded: false
+  });
+  const qIdx = prompt.indexOf("Question:\nWhat is react");
+  const tplIdx = prompt.indexOf("## 1. Definition");
+  const idIdx = prompt.indexOf("[IDENTITY RULE]");
+  assert.ok(qIdx >= 0 && tplIdx > qIdx && idIdx > tplIdx);
+
+  const generalPrompt = buildTurnPrompt("What is react", {
+    interviewMode: false,
+    windowSeeded: false
+  });
+  assert.ok(
+    generalPrompt.indexOf("Question:\nWhat is react") < generalPrompt.indexOf("[IDENTITY RULE]")
+  );
+});
+
 test("buildHomeAssistantPrompt omits repeated guide and history when browser window is already seeded", () => {
   const msgs = [
     { role: "user" as const, text: "How does Alt+L work?" },
@@ -127,6 +147,10 @@ test("buildHomeAssistantPrompt omits repeated guide and history when browser win
 
   const unseeded = buildHomeAssistantPrompt(msgs, { windowSeeded: false });
   assert.ok(unseeded.prompt.includes("[RECENT CONVERSATION CONTEXT]"));
+  assert.ok(
+    unseeded.prompt.indexOf("[VISITOR FOLLOW-UP QUESTION]") <
+      unseeded.prompt.indexOf("[IDENTITY & VOICE]")
+  );
 
   const seeded = buildHomeAssistantPrompt(msgs, { windowSeeded: true });
   assert.equal(seeded.prompt, "Does it work with earbuds?");

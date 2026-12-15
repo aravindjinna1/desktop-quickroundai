@@ -8,10 +8,12 @@ import {
   buildResumeAndJdBlock,
   cleanInterviewTranscript,
   composeScreenImageAndOcrPrompt,
+  couldBeGreetingNonAnswerPrefix,
   formatTextAttachmentsBlock,
   getAnswerStylePreset,
   getFallbackProviderOrder,
   isDirectIdentityQuestion,
+  isGreetingNonAnswer,
   normalizeIncomingAttachments,
   sanitizeAssistantIdentityText
 } from "../client/shared/interview-helpers";
@@ -348,5 +350,32 @@ describe("shared/interview-helpers", () => {
     expect(prompt).toContain("function twoSum(nums, target) {}");
     expect(prompt).toContain("attached screenshot image(s)");
     expect(prompt).toContain("Solve the coding problem shown.");
+  });
+
+  it("detects setup greeting non-answers while allowing genuine answers and greetings", () => {
+    expect(
+      isGreetingNonAnswer(
+        "I'm happy to assist you with any questions you may have. What's on your mind?",
+        "Question:\nWhat is react\n\n## 1. Definition"
+      )
+    ).toBe(true);
+    expect(
+      couldBeGreetingNonAnswerPrefix(
+        "I'm ready to assist you.",
+        "Question:\nWhat is react"
+      )
+    ).toBe(true);
+    expect(
+      isGreetingNonAnswer(
+        "## 1. Definition\nReact is a JavaScript library for building UIs.",
+        "Question:\nWhat is react"
+      )
+    ).toBe(false);
+    expect(
+      isGreetingNonAnswer(
+        "I'm happy to assist you with any questions you may have. What's on your mind?",
+        "Question:\nhi"
+      )
+    ).toBe(false);
   });
 });

@@ -10,7 +10,7 @@ import {
   ensurePricingCardsSeeded,
   getProductConfigRepo
 } from "./db/admin.repo";
-import { closeBrowserBridge } from "./services/ai-providers.service";
+import { closeBrowserBridge, scheduleBootBrowserPrewarm } from "./services/ai-providers.service";
 import { warmUpLocalWhisper } from "./services/speech.service";
 import { shouldWarmUpLocalSpeechOnBoot } from "./services/speech.helpers";
 import { terminateOcrWorker } from "./services/ocr.service";
@@ -281,6 +281,9 @@ export async function bootstrap(): Promise<void> {
     } else {
       logger.info("Server speech model pre-warmup paused (browser ASR active; set AI_BRIDGE_WARMUP_WHISPER=true to resume).");
     }
+
+    // Pre-launch Chromium + warm one standby DeepAI tab in background so the first question has zero cold-start delay.
+    scheduleBootBrowserPrewarm(400);
   });
 
   let shuttingDown = false;

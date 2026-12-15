@@ -724,7 +724,8 @@ export function WorkspaceShell() {
   }, []);
 
   useEffect(() => {
-    if (!isAuthenticated || !isWorkspacePage) return;
+    if (!isWorkspacePage) return;
+    if (!isAuthenticated && !getAuthToken()) return;
     void triggerWorkspacePrewarm(false);
 
     let unsubscribeSpeech = () => {};
@@ -1082,6 +1083,9 @@ export function WorkspaceShell() {
         }
 
         if (latestAccumulated) {
+          setIsStreaming(false);
+          setStreamingText("");
+          setStreamingInfo("");
           setMessages((prev) => [
             ...prev,
             {

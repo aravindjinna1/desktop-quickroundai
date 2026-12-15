@@ -129,7 +129,7 @@ export function AuthShell({ initialMode = "login", initialToken = "" }: AuthShel
     setServerConnState("checking");
     try {
       const res = await fetchWithBackendResilience(
-        "/api/health",
+        "/api/health?warm=1",
         { method: "GET", cache: "no-store" },
         { primaryRetryDelaysMs: [1500], attemptTimeoutMs: 7000 }
       );

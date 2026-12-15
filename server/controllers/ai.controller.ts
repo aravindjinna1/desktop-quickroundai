@@ -643,6 +643,14 @@ export async function chatStreamController(req: Request, res: Response): Promise
       }
       try {
         const { prompt: promptForCand, startFreshChat } = buildVisionPrompt(candKey, false);
+        const isLastAttempt = i === attemptPlan.length - 1;
+        const firstTokenTimeoutMs = isLastAttempt
+          ? cloudMode
+            ? 15000
+            : 20000
+          : cloudMode
+            ? 9000
+            : 11000;
         const lastText = await executeBrowserBridgeTurn(
           candKey,
           promptForCand,
@@ -654,7 +662,8 @@ export async function chatStreamController(req: Request, res: Response): Promise
           sessionKey,
           {
             startFreshChat: step.forceNewTab ? false : startFreshChat,
-            forceNewTab: step.forceNewTab
+            forceNewTab: step.forceNewTab,
+            firstTokenTimeoutMs
           }
         );
         markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);
@@ -931,8 +940,17 @@ export async function chatNonStreamController(req: Request, res: Response): Prom
 
     let lastErr: unknown = null;
     try {
-      for (const step of attemptPlan) {
+      for (let i = 0; i < attemptPlan.length; i++) {
+        const step = attemptPlan[i];
         const candKey = step.provider;
+        const isLastAttempt = i === attemptPlan.length - 1;
+        const firstTokenTimeoutMs = isLastAttempt
+          ? cloudMode
+            ? 15000
+            : 20000
+          : cloudMode
+            ? 9000
+            : 11000;
         try {
           const { prompt: promptForCand, startFreshChat } = buildVisionPrompt(candKey, false);
           fullAnswer = await executeBrowserBridgeTurn(
@@ -946,7 +964,8 @@ export async function chatNonStreamController(req: Request, res: Response): Prom
             sessionKey,
             {
               startFreshChat: step.forceNewTab ? false : startFreshChat,
-              forceNewTab: step.forceNewTab
+              forceNewTab: step.forceNewTab,
+              firstTokenTimeoutMs
             }
           );
           markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);

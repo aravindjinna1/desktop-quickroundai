@@ -78,9 +78,9 @@ export function buildHomeAssistantPrompt(
     .map((m) => ({ role: m.role, text: m.text }));
 
   if (userTurnCount <= 1) {
-    // First message: include complete Home page product guidance and context once.
+    // First message: place visitor question up front, followed by product knowledge and concise rules.
     const prompt = [
-      IDENTITY_SYSTEM_RULE,
+      `[VISITOR QUESTION]\n${latestUserQuestion}`,
       "",
       "[QUICK ROUND AI PRODUCT KNOWLEDGE]",
       HOME_PRODUCT_CONTEXT,
@@ -88,7 +88,7 @@ export function buildHomeAssistantPrompt(
       "[STYLE GUIDANCE]",
       "Answer clearly and honestly using only the product details above.",
       "",
-      `[VISITOR QUESTION]\n${latestUserQuestion}`
+      IDENTITY_SYSTEM_RULE
     ].join("\n");
 
     return {
@@ -107,13 +107,13 @@ export function buildHomeAssistantPrompt(
     };
   }
 
-  // Unseeded window / fallback / stateless: include recent conversation context without repeating full product guide.
+  // Unseeded window / fallback / stateless: include question first, then recent context and identity rule.
   const conversationContext = buildConversationContextBlock(previousMessages, 3, 1800);
-  const sections = [IDENTITY_SYSTEM_RULE];
+  const sections = [`[VISITOR FOLLOW-UP QUESTION]\n${latestUserQuestion}`];
   if (conversationContext) {
     sections.push("", conversationContext);
   }
-  sections.push("", `[VISITOR FOLLOW-UP QUESTION]\n${latestUserQuestion}`);
+  sections.push("", IDENTITY_SYSTEM_RULE);
 
   return {
     prompt: sections.join("\n"),

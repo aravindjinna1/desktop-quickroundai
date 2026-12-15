@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { Router } from "express";
 import { publicLatestDesktopReleaseController } from "../controllers/admin.controller";
+import { scheduleBootBrowserPrewarm } from "../services/ai-providers.service";
 import { getHealthStatus } from "../services/health.service";
 import { asyncHandler } from "../utils/errors";
 
@@ -57,7 +58,10 @@ function getBuildFingerprint(): { buildId: string; version: string; fingerprint:
 
 healthRouter.get(
   "/health",
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    if (req.query.warm === "1") {
+      scheduleBootBrowserPrewarm(0);
+    }
     const report = await getHealthStatus();
     res.status(200).json({ ...report, ok: true });
   })

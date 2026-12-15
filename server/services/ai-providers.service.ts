@@ -22,6 +22,8 @@ import {
   buildPromptSetupSnapshot,
   buildTurnPrompt,
   composeScreenImageAndOcrPrompt,
+  couldBeGreetingNonAnswerPrefix,
+  isGreetingNonAnswer,
   parseImageDataUrl,
   sanitizeAssistantIdentityText,
   type BuildTurnPromptOptions,
@@ -113,6 +115,15 @@ let browserConnectionMode: string | null = null;
 let activeBrowserName: string | null = null;
 let browserLaunchLock: Promise<void> = Promise.resolve();
 let ocrBusy = false;
+
+interface StandbyProviderSlot {
+  providerKey: ProviderId;
+  context: BrowserContext;
+  page: Page;
+  readyAt: number;
+}
+let standbySlot: StandbyProviderSlot | null = null;
+let standbyWarmPromise: Promise<void> | null = null;
 
 const bridgeSessions = new Map<string, BridgeSessionState>();
 const attachedProviderCloseListeners = new WeakSet<Page>();
@@ -817,6 +828,13 @@ export async function releaseBridgeSession(sessionKey: string): Promise<void> {
 }
 
 export async function closeBrowserBridge(): Promise<void> {
+  const prevStandby = standbySlot;
+  standbySlot = null;
+  standbyWarmPromise = null;
+  if (prevStandby) {
+    await prevStandby.context.close().catch(() => {});
+  }
+
   const prevPersistentContext = sharedPersistentContext;
   const prevBrowser = browser;
   const prevMode = browserConnectionMode;
@@ -1364,10 +1382,11 @@ async function ensureBrowserBackend(targetBrowser: BrowserId): Promise<void> {
 
 const cloudTrimmedContexts = new WeakSet<BrowserContext>();
 const CLOUD_BLOCKED_AD_HOST_RE =
-  /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|amazon-adsystem\.com|criteo\.com|criteo\.net|pubmatic\.com|rubiconproject\.com|openx\.net|taboola\.com|outbrain\.com|scorecardresearch\.com|quantserve\.com|googletagmanager\.com|google-analytics\.com)$/i;
+  /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|amazon-adsystem\.com|criteo\.com|criteo\.net|pubmatic\.com|rubiconproject\.com|openx\.net|taboola\.com|outbrain\.com|scorecardresearch\.com|quantserve\.com|googletagmanager\.com|google-analytics\.com|connect\.facebook\.net|alb\.reddit\.com|redditstatic\.com|clarity\.ms|hotjar\.com|adsrvr\.org|bidswitch\.net|casalemedia\.com|adnxs\.com|omtrdc\.net|amplitude\.com|mixpanel\.com|intercom\.io|ecs\.us-east-2\.on\.aws)$/i;
 
 async function installCloudContextResourceTrim(ctx: BrowserContext): Promise<void> {
-  if (!isHeadlessCloudEnv() || cloudTrimmedContexts.has(ctx)) return;
+  const headlessBg = isHeadlessCloudEnv() || getAiBridgeHeadless();
+  if (!headlessBg || cloudTrimmedContexts.has(ctx)) return;
   cloudTrimmedContexts.add(ctx);
   await ctx
     .route("**/*", (route) => {
@@ -1377,8 +1396,13 @@ async function installCloudContextResourceTrim(ctx: BrowserContext): Promise<voi
         if (type === "media" || type === "font") {
           return route.abort();
         }
-        const hostname = new URL(req.url()).hostname;
-        if (CLOUD_BLOCKED_AD_HOST_RE.test(hostname)) {
+        const rawUrl = req.url();
+        const parsed = new URL(rawUrl);
+        if (
+          CLOUD_BLOCKED_AD_HOST_RE.test(parsed.hostname) ||
+          (parsed.hostname === "www.facebook.com" && parsed.pathname.startsWith("/tr")) ||
+          rawUrl.includes("thrad-placement-proxy")
+        ) {
           return route.abort();
         }
       } catch {
@@ -1389,9 +1413,150 @@ async function installCloudContextResourceTrim(ctx: BrowserContext): Promise<voi
     .catch(() => {});
 }
 
+const STANDBY_MAX_AGE_MS = 5 * 60_000;
+
+async function createIsolatedProviderContext(targetBrowser: BrowserId): Promise<BrowserContext> {
+  if (!browser) {
+    throw new Error(`Could not initialize ${BROWSER_CATALOG[targetBrowser].name} browser session.`);
+  }
+  const isolatedContext = await browser.newContext({
+    userAgent: getUserAgentForBrowser(targetBrowser),
+    viewport: { width: 1280, height: 800 }
+  });
+  await installCloudContextResourceTrim(isolatedContext);
+  await isolatedContext
+    .addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+    })
+    .catch(() => {});
+  return isolatedContext;
+}
+
+function bindIsolatedContextCleanup(session: BridgeSessionState, isolatedContext: BrowserContext): void {
+  isolatedContext.on("close", () => {
+    if (session.context === isolatedContext) {
+      session.context = null;
+      session.activePage = null;
+      session.providerPages.clear();
+      session.pageReadyAt.clear();
+      session.providerWindowSeeds.clear();
+    }
+  });
+}
+
+function claimStandbyDeepAiSlot(session: BridgeSessionState): boolean {
+  const slot = standbySlot;
+  if (!slot) return false;
+  if (Date.now() - slot.readyAt > STANDBY_MAX_AGE_MS) {
+    standbySlot = null;
+    void slot.context.close().catch(() => {});
+    return false;
+  }
+  try {
+    if (slot.page.isClosed()) {
+      standbySlot = null;
+      void slot.context.close().catch(() => {});
+      return false;
+    }
+    slot.context.pages();
+  } catch {
+    standbySlot = null;
+    return false;
+  }
+
+  standbySlot = null;
+  session.context = slot.context;
+  session.ownsContext = true;
+  session.activePage = slot.page;
+  session.activeProviderId = slot.providerKey;
+  session.providerPages.set(slot.providerKey, slot.page);
+  session.pageReadyAt.set(slot.providerKey, slot.readyAt);
+  session.lastError = null;
+  bindIsolatedContextCleanup(session, slot.context);
+  attachProviderPageCloseListener(session, slot.providerKey, slot.page);
+  return true;
+}
+
+export async function prewarmBootStandbyBridge(): Promise<void> {
+  if (standbySlot && Date.now() - standbySlot.readyAt <= STANDBY_MAX_AGE_MS) {
+    try {
+      if (!standbySlot.page.isClosed()) return;
+    } catch {}
+    standbySlot = null;
+  }
+  if (standbyWarmPromise) return standbyWarmPromise;
+
+  standbyWarmPromise = (async () => {
+    let tempCtx: BrowserContext | null = null;
+    try {
+      const targetBrowser = resolvePreferredBrowser();
+      await ensureBrowserBackend(targetBrowser);
+      if (sharedPersistentContext) return;
+      tempCtx = await createIsolatedProviderContext(targetBrowser);
+      const page = await tempCtx.newPage();
+      const navTimeoutMs = isHeadlessCloudEnv() ? 18000 : 25000;
+      await page.goto(PROVIDER_CATALOG.deepai.url, {
+        waitUntil: "domcontentloaded",
+        timeout: navTimeoutMs
+      });
+      await dismissProviderPopupsFast(page, "deepai");
+      await installDomHelpers(page);
+      let ready = await isPromptReadyFast(page, PROVIDER_SELECTORS.deepai.prompt);
+      if (!ready) {
+        await page
+          .locator(PROVIDER_SELECTORS.deepai.prompt.join(", "))
+          .first()
+          .waitFor({ state: "visible", timeout: 4500 })
+          .catch(() => {});
+        await dismissProviderPopupsFast(page, "deepai");
+        ready = await isPromptReadyFast(page, PROVIDER_SELECTORS.deepai.prompt);
+      }
+      if (!ready || page.isClosed()) {
+        await tempCtx.close().catch(() => {});
+        return;
+      }
+      const readyCtx = tempCtx;
+      tempCtx = null;
+      const slotRef: StandbyProviderSlot = {
+        providerKey: "deepai",
+        context: readyCtx,
+        page,
+        readyAt: Date.now()
+      };
+      standbySlot = slotRef;
+      page.on("close", () => {
+        if (standbySlot === slotRef) standbySlot = null;
+      });
+      readyCtx.on("close", () => {
+        if (standbySlot === slotRef) standbySlot = null;
+      });
+      logger.debug("Boot standby DeepAI browser tab warmed and ready");
+    } catch (err) {
+      if (tempCtx) await tempCtx.close().catch(() => {});
+      logger.debug("Boot standby DeepAI warmup skipped", {
+        reason: err instanceof Error ? err.message.split("\n")[0] : String(err)
+      });
+    } finally {
+      standbyWarmPromise = null;
+    }
+  })();
+
+  return standbyWarmPromise;
+}
+
+export function scheduleBootBrowserPrewarm(delayMs = 350): void {
+  if (process.env.NODE_ENV === "test" || process.env.VITEST) return;
+  if (standbySlot || standbyWarmPromise) return;
+  const timer = setTimeout(() => {
+    void prewarmBootStandbyBridge();
+  }, Math.max(0, delayMs));
+  timer.unref();
+}
+
 async function ensureSessionContext(
   session: BridgeSessionState,
-  targetBrowser: BrowserId
+  targetBrowser: BrowserId,
+  signal?: AbortSignal
 ): Promise<BrowserContext> {
   await ensureBrowserBackend(targetBrowser);
 
@@ -1415,6 +1580,26 @@ async function ensureSessionContext(
     }
   }
 
+  // If boot standby warmup is nearly done and this session uses the default browser, wait briefly to adopt its warm tab instead of competing.
+  if (standbyWarmPromise && targetBrowser === resolvePreferredBrowser()) {
+    await Promise.race([
+      standbyWarmPromise.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+      ...(signal
+        ? [
+            new Promise<void>((resolve) => {
+              if (signal.aborted) resolve();
+              else signal.addEventListener("abort", () => resolve(), { once: true });
+            })
+          ]
+        : [])
+    ]);
+  }
+
+  if (!signal?.aborted && targetBrowser === resolvePreferredBrowser() && claimStandbyDeepAiSlot(session)) {
+    return session.context!;
+  }
+
   if (!browser || !browser.isConnected()) {
     await ensureBrowserBackend(targetBrowser);
   }
@@ -1422,26 +1607,8 @@ async function ensureSessionContext(
     throw new Error(`Could not initialize ${BROWSER_CATALOG[targetBrowser].name} browser session.`);
   }
 
-  const isolatedContext = await browser.newContext({
-    userAgent: getUserAgentForBrowser(targetBrowser),
-    viewport: { width: 1280, height: 800 }
-  });
-  await installCloudContextResourceTrim(isolatedContext);
-  await isolatedContext
-    .addInitScript(() => {
-      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-    })
-    .catch(() => {});
-
-  isolatedContext.on("close", () => {
-    if (session.context === isolatedContext) {
-      session.context = null;
-      session.activePage = null;
-      session.providerPages.clear();
-      session.pageReadyAt.clear();
-      session.providerWindowSeeds.clear();
-    }
-  });
+  const isolatedContext = await createIsolatedProviderContext(targetBrowser);
+  bindIsolatedContextCleanup(session, isolatedContext);
 
   session.context = isolatedContext;
   session.ownsContext = true;
@@ -1500,19 +1667,15 @@ async function dismissProviderPopupsFast(page: Page, providerKey: ProviderId): P
             }
           }
         }
+        const buttons = document.querySelectorAll("button");
+        for (const btn of Array.from(buttons).slice(0, 40)) {
+          const label = (btn.textContent || "").trim();
+          if (/^(?:Stay logged out|Maybe later)$/i.test(label) && btn.offsetParent !== null) {
+            btn.click();
+          }
+        }
       }, providerKey)
       .catch(() => {});
-
-    const textCloseButtons = page.locator(
-      'button:has-text("Stay logged out"), button:has-text("Maybe later")'
-    );
-    const count = await textCloseButtons.count().catch(() => 0);
-    for (let i = 0; i < Math.min(count, 3); i++) {
-      const btn = textCloseButtons.nth(i);
-      if (await btn.isVisible().catch(() => false)) {
-        await btn.click({ timeout: 250 }).catch(() => {});
-      }
-    }
   } catch {
     // Ignore popup dismissal failures
   }
@@ -1622,7 +1785,7 @@ async function getProviderPageLocked(
 
   session.lastError = null;
   const activeContext = await raceWithAbort(
-    ensureSessionContext(session, targetBrowser),
+    ensureSessionContext(session, targetBrowser, options.signal),
     options.signal
   );
   session.activeProviderId = providerKey;
@@ -2797,10 +2960,6 @@ export async function executeBrowserBridgeTurn(
   const provider = PROVIDER_CATALOG[providerKey];
   const selectors = PROVIDER_SELECTORS[providerKey];
   const session = getOrCreateSession(sessionKey);
-  const wasFreshlyWarmed =
-    !options.startFreshChat &&
-    !options.forceNewTab &&
-    isPrewarmedPageFresh(session.pageReadyAt.get(providerKey));
   const assistant = await getProviderPage(providerKey, requestedBrowser, session.key, {
     startFreshChat: options.startFreshChat,
     forceNewTab: options.forceNewTab,
@@ -2810,6 +2969,12 @@ export async function executeBrowserBridgeTurn(
   if (signal?.aborted) {
     throw new BridgeGateError("Request cancelled.");
   }
+
+  // Re-evaluate freshness AFTER getProviderPage returns (in case prewarm finished right ahead of us in switchLock).
+  const wasFreshlyWarmed =
+    !options.startFreshChat &&
+    !options.forceNewTab &&
+    isPrewarmedPageFresh(session.pageReadyAt.get(providerKey));
 
   if (!wasFreshlyWarmed) {
     await dismissProviderPopupsFast(assistant, providerKey);
@@ -2904,33 +3069,52 @@ export async function executeBrowserBridgeTurn(
       await assistant.keyboard.insertText(effectiveQuestion);
     }
 
-    // Wait briefly (up to 480ms) for React/Svelte state to enable the Send button
-    let sent = false;
-    const sendWaitStart = Date.now();
-    while (Date.now() - sendWaitStart < 480 && !sent) {
-      for (const sendSel of selectors.send) {
-        const sendBtn = assistant.locator(sendSel).first();
-        if (
-          (await sendBtn.count().catch(() => 0)) > 0 &&
-          (await sendBtn.isVisible().catch(() => false)) &&
-          (await sendBtn.isEnabled().catch(() => false))
-        ) {
-          await sendBtn.click({ timeout: 1500 }).catch(() => {});
-          sent = true;
-          break;
+    const clickSendButtonFast = async (): Promise<boolean> => {
+      const sendWaitStart = Date.now();
+      while (Date.now() - sendWaitStart < 480) {
+        for (const sendSel of selectors.send) {
+          const sendBtn = assistant.locator(sendSel).first();
+          if (
+            (await sendBtn.count().catch(() => 0)) > 0 &&
+            (await sendBtn.isVisible().catch(() => false)) &&
+            (await sendBtn.isEnabled().catch(() => false))
+          ) {
+            await sendBtn.click({ timeout: 1500 }).catch(() => {});
+            return true;
+          }
         }
+        await assistant.waitForTimeout(35);
       }
-      if (!sent) await assistant.waitForTimeout(35);
-    }
+      return false;
+    };
+
+    const sent = await clickSendButtonFast();
     if (!sent) {
       await assistant.keyboard.press("Enter");
     }
+
+    // Verify textarea cleared (for providers like DeepAI that clear immediately on submit);
+    // if JS wasn't bound yet, wait briefly and re-submit once instead of waiting full firstTokenTimeoutMs.
+    if (providerKey === "deepai" && (tagName === "TEXTAREA" || tagName === "INPUT")) {
+      await assistant.waitForTimeout(160);
+      const valAfterSend = await prompt.inputValue().catch(() => "");
+      if (valAfterSend.trim().length > 0) {
+        await assistant.waitForTimeout(250);
+        const retryClicked = await clickSendButtonFast();
+        if (!retryClicked) {
+          await prompt.focus().catch(() => {});
+          await assistant.keyboard.press("Enter");
+        }
+      }
+    }
+
     if (providerKey === "duckai") {
       await assistant.waitForTimeout(350);
       await dismissDuckAiConsentIfVisible(assistant, providerKey);
     }
 
     let lastText = "";
+    let streamedText = "";
     let stableCount = 0;
     let firstDomErrorAt: number | null = null;
     const startTime = Date.now();
@@ -2967,12 +3151,15 @@ export async function executeBrowserBridgeTurn(
 
       const sanitizedCurrent = currentText ? sanitizeAssistantIdentityText(currentText) : "";
       if (sanitizedCurrent && sanitizedCurrent !== lastText) {
-        const delta = sanitizedCurrent.startsWith(lastText)
-          ? sanitizedCurrent.slice(lastText.length)
-          : sanitizedCurrent;
         lastText = sanitizedCurrent;
         stableCount = 0;
-        if (!signal?.aborted && !res.writableEnded) {
+        const holdForGreetingCheck =
+          !streamedText && couldBeGreetingNonAnswerPrefix(sanitizedCurrent, effectiveQuestion);
+        if (!holdForGreetingCheck && !signal?.aborted && !res.writableEnded) {
+          const delta = sanitizedCurrent.startsWith(streamedText)
+            ? sanitizedCurrent.slice(streamedText.length)
+            : sanitizedCurrent;
+          streamedText = sanitizedCurrent;
           res.write(`data: ${JSON.stringify({ type: "chunk", text: sanitizedCurrent, delta })}\n\n`);
         }
       } else if (sanitizedCurrent && sanitizedCurrent === lastText) {
@@ -2995,6 +3182,19 @@ export async function executeBrowserBridgeTurn(
           `No response received from ${provider.name} via ${activeBrowserName || "Browser Bridge"}.`
         )
       );
+    }
+
+    if (isGreetingNonAnswer(lastText, effectiveQuestion)) {
+      throw new BridgeGateError(
+        `${provider.name} returned a setup greeting instead of answering the question.`
+      );
+    }
+
+    if (lastText !== streamedText && !signal?.aborted && !res.writableEnded) {
+      const delta = lastText.startsWith(streamedText)
+        ? lastText.slice(streamedText.length)
+        : lastText;
+      res.write(`data: ${JSON.stringify({ type: "chunk", text: lastText, delta })}\n\n`);
     }
 
     session.lastError = null;
