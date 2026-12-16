@@ -87,7 +87,7 @@ export const ANSWER_STYLES: Record<AnswerStyleId, AnswerStylePreset> = {
     shortLabel: "STAR Method",
     description: "Situation, Task, Action & Result grounded in your projects",
     instruction: [
-      "Give a genuine first-person STAR answer using my profile/resume (do not invent unrelated companies):",
+      "Give a genuine first-person STAR answer for behavioral, project, or experience questions using my profile/resume (do not invent unrelated companies):",
       "## Situation",
       "Brief project, team, and problem context.",
       "## Task",
@@ -194,7 +194,8 @@ export function buildPersonalizedProfileBlock(profile: Partial<InterviewProfile>
   if (profile.keyDetails) parts.push(`- Projects & Highlights:\n${profile.keyDetails}`);
   if (!parts.length) return "";
   return [
-    "[CANDIDATE PROFILE — USE FOR PERSONALIZED EXAMPLES & INTROS]",
+    "[CANDIDATE PROFILE — BACKGROUND CONTEXT ONLY]",
+    "Use this only when answering self-introductions, behavioral questions, or project experience questions. Never force company/role intros into unrelated technical definitions or concept questions.",
     ...parts
   ].join("\n");
 }
@@ -300,10 +301,57 @@ export interface BuildTurnPromptOptions {
   customTemplate?: string;
   /** True when the target AI chat window already received this chat's setup & prior turns */
   windowSeeded?: boolean;
+  /** True when a non-casual interview-mode setup has already been sent to this window */
+  previousInterviewSetupSeeded?: boolean;
   /** Setup snapshot previously sent to this live chat window (for mid-chat setting diffs) */
   previousSetup?: PromptSetupSnapshot | null;
   /** Optional screen OCR/MCQ enricher */
   screenEnricher?: (msg: string) => string;
+}
+
+const PURE_CASUAL_OR_ACK_RE =
+  /^(?:hi+|hello+|hey+|helo+|hlo+|yo+|sup+|greetings|good\s+(?:morning|afternoon|evening|night)|how\s+(?:are\s+you|r\s+u|is\s+it\s+going|you\s+doing)|what(?:'s|’s)?\s+up|ok(?:ay)?|k|kk|thanks?(?:\s+you)?|ty|thx|thank\s+you(?:\s+(?:so\s+much|very\s+much))?|cool|great|nice|awesome|got\s+it|understood|makes\s+sense|yes|yeah|yep|no|nope|sure|alright|fine|test(?:ing)?|mic\s*(?:check|test)|hello\s+test(?:ing)?|are\s+you\s+(?:there|ready|working|alive)|can\s+you\s+hear\s+me)[\s!?.,~]*$/i;
+
+const CONVERSATIONAL_META_CORRECTION_RE =
+  /\b(?:i\s+(?:have\s+not|haven't|havent|did\s+not|didn't|didnt|never)\s+asked?\b|that(?:'s|’s|\s+is)\s+not\s+what\s+i\s+asked|not\s+what\s+i\s+(?:asked|meant)|wrong\s+answer|you\s+(?:didn't|did\s+not)\s+answer|why\s+(?:did|are)\s+you\s+(?:answering|talking\s+about|giving|saying)|stop\s+talking\s+about)\b/i;
+
+const EXPLICIT_TOPIC_REQUEST_RE =
+  /\b(?:what\s+(?:is|are)|explain|define|write|code|implement|solve|design|how\s+(?:does|do|to)|difference\s+between|compare|tell\s+me\s+about)\b/i;
+
+export function isCasualOrConversationalMessage(questionText: string): boolean {
+  const clean = String(questionText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return false;
+  if (PURE_CASUAL_OR_ACK_RE.test(clean)) return true;
+  if (
+    clean.length <= 220 &&
+    CONVERSATIONAL_META_CORRECTION_RE.test(clean) &&
+    !EXPLICIT_TOPIC_REQUEST_RE.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const BEHAVIORAL_PERSONAL_QUESTION_RE =
+  /\b(?:tell\s+me\s+about\s+(?:yourself|your\s+(?:[\w-]+\s+){0,2}(?:background|experience|project|projects|work|role|team|career|journey)|a\s+(?:[\w-]+\s+){0,2}(?:time|situation|project|challenge|conflict|mistake|failure|migration|incident|outage|decision))|introduce\s+yourself|about\s+yourself|walk\s+me\s+through\s+(?:your|the)\s+(?:[\w-]+\s+){0,2}(?:resume|cv|background|experience|project)|describe\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}(?:time|situation|project|challenge|conflict|scenario|experience)|give\s+(?:me\s+)?an?\s+example\s+of\s+(?:when|how|a\s+time)|how\s+(?:did|have)\s+you\s+(?:handle|handled|deal|dealt|solve|solved|resolve|resolved|manage|managed|lead|led|approach|approached|work|worked|implement|implemented|optimize|optimized|fix|fixed|debug|debugged|migrate|migrated)|what\s+did\s+you\s+do\s+when|have\s+you\s+ever|why\s+(?:should\s+we\s+hire|do\s+you\s+want|are\s+you\s+interested|are\s+you\s+leaving)|where\s+do\s+you\s+see\s+yourself|(?:greatest|biggest)\s+(?:strength|weakness|challenge|achievement|accomplishment|mistake|failure)|strengths?\s+and\s+weaknesses?|star\s+(?:response|answer|method|format|example|story)|(?:my|your|our)\s+(?:[\w-]+\s+){0,2}(?:project|projects|experience|role|team|work|contribution|achievement|achievements|background|career|responsibility|responsibilities))\b/i;
+
+export function isBehavioralOrPersonalQuestion(questionText: string): boolean {
+  const clean = String(questionText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return false;
+  return BEHAVIORAL_PERSONAL_QUESTION_RE.test(clean);
+}
+
+export function didTurnApplyInterviewSetup(
+  rawQuestion: string,
+  options: Pick<BuildTurnPromptOptions, "interviewMode" | "screenEnricher"> = {}
+): boolean {
+  if (options.interviewMode === false) return false;
+  const screenEnriched = options.screenEnricher
+    ? options.screenEnricher(rawQuestion)
+    : rawQuestion;
+  const hasScreenGuidelines = screenEnriched.includes("[MULTIPLE-CHOICE & ACCURACY GUIDELINES]");
+  if (hasScreenGuidelines) return true;
+  return !isCasualOrConversationalMessage(rawQuestion);
 }
 
 export function buildTurnPrompt(
@@ -316,12 +364,44 @@ export function buildTurnPrompt(
   const currentSetup = buildPromptSetupSnapshot(options);
   const profile = options.profile || {};
   const hasScreenGuidelines = screenEnriched.includes("[MULTIPLE-CHOICE & ACCURACY GUIDELINES]");
+  const isCasual = !hasScreenGuidelines && isCasualOrConversationalMessage(rawQuestion);
+  const isBehavioralQ = isBehavioralOrPersonalQuestion(rawQuestion);
+  const adaptStarToTechnical =
+    currentSetup.interviewMode &&
+    currentSetup.answerStyle === "behavioral_star" &&
+    !hasScreenGuidelines &&
+    !isCasual &&
+    !isBehavioralQ;
 
-  const stylePreset = getAnswerStylePreset(currentSetup.answerStyle);
+  const effectiveStyleId: AnswerStyleId = adaptStarToTechnical
+    ? "deep_technical"
+    : currentSetup.answerStyle;
+  const stylePreset = getAnswerStylePreset(effectiveStyleId);
   const template =
-    currentSetup.answerStyle === "deep_technical"
-      ? currentSetup.customTemplate || DEFAULT_INTERVIEW_TEMPLATE
+    effectiveStyleId === "deep_technical"
+      ? (!adaptStarToTechnical ? currentSetup.customTemplate : "") || DEFAULT_INTERVIEW_TEMPLATE
       : stylePreset.instruction;
+
+  if (isCasual) {
+    if (options.windowSeeded) {
+      return [
+        screenEnriched,
+        "(Reply naturally and briefly in 1-2 sentences to this conversational message. Do NOT invent a technical topic or use a 5-step/STAR template.)"
+      ].join("\n\n");
+    }
+    const casualContext =
+      options.contextWindowEnabled !== false
+        ? buildConversationContextBlock(options.recentMessages || [], 2, 1200)
+        : "";
+    return [
+      screenEnriched,
+      "(Reply naturally and briefly in 1-2 sentences to this conversational message. Do NOT invent any technical topic, definition, or numbered template.)",
+      casualContext,
+      ASSISTANT_IDENTITY_RULE
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
 
   // Live stateful AI window ALREADY has identity, profile, template, and prior turns in its thread.
   // Send ONLY the clean question (plus a compact delta if the user changed settings mid-chat).
@@ -336,18 +416,25 @@ export function buildTurnPrompt(
       return deltas.length ? [...deltas, screenEnriched].join("\n\n") : screenEnriched;
     }
 
-    if (prev && !prev.interviewMode) {
-      // Switched from General -> Interview mode mid-chat: send interview setup once without repeating identity/history
+    if ((prev && !prev.interviewMode) || options.previousInterviewSetupSeeded === false) {
+      // Window was previously only in General mode or only saw casual greetings:
+      // send the question FIRST, then initialize interview formatting + profile + identity once.
       const profileBlock = buildPersonalizedProfileBlock(profile);
       const resumeJdBlock = buildResumeAndJdBlock(profile);
       const teleprompterBlock = buildTeleprompterInstruction(currentSetup.teleprompterMode);
+      const directTechNote =
+        !hasScreenGuidelines && !isBehavioralQ
+          ? "Answer the user's question directly. Do not open with a self-introduction, STAR story, or unrelated company/role narrative."
+          : "";
       return [
-        "[INTERVIEW MODE ENABLED]",
+        hasScreenGuidelines ? screenEnriched : `Question:\n${screenEnriched}`,
+        options.previousInterviewSetupSeeded === false ? "" : "[INTERVIEW MODE ENABLED]",
         hasScreenGuidelines ? "" : template,
+        directTechNote,
         profileBlock,
         resumeJdBlock,
         teleprompterBlock,
-        hasScreenGuidelines ? screenEnriched : `Question:\n${screenEnriched}`
+        options.previousInterviewSetupSeeded === false ? ASSISTANT_IDENTITY_RULE : ""
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -359,6 +446,16 @@ export function buildTurnPrompt(
         prev.customTemplate !== currentSetup.customTemplate
       ) {
         if (!hasScreenGuidelines) {
+          deltas.push(`[STYLE UPDATE — ${stylePreset.shortLabel}]\n${template}`);
+        }
+      } else if (adaptStarToTechnical) {
+        deltas.push(
+          "[ANSWER DIRECTLY — NON-STAR]\nIgnore STAR story format and personal/company intros for this question. If asking about a technical/coding concept, use the 5-step Deep Technical format (## 1. Definition, ## 2. Purpose, ## 3. Working, ## 4. Practical Example, ## 5. Important Point); otherwise answer clearly and concisely."
+        );
+      } else if (currentSetup.answerStyle === "behavioral_star" && isBehavioralQ && !hasScreenGuidelines) {
+        const recentUserMsgs = (options.recentMessages || []).filter((m) => m.role === "user");
+        const prevUser = recentUserMsgs[recentUserMsgs.length - 1];
+        if (prevUser && !isBehavioralOrPersonalQuestion(prevUser.text)) {
           deltas.push(`[STYLE UPDATE — ${stylePreset.shortLabel}]\n${template}`);
         }
       }
@@ -377,7 +474,9 @@ export function buildTurnPrompt(
       }
     }
 
-    return deltas.length ? [...deltas, screenEnriched].join("\n\n") : screenEnriched;
+    return deltas.length
+      ? [hasScreenGuidelines ? screenEnriched : `Question:\n${screenEnriched}`, ...deltas].join("\n\n")
+      : screenEnriched;
   }
 
   // First turn / new chat / unseeded window / stateless API: place the actual question FIRST
@@ -397,6 +496,10 @@ export function buildTurnPrompt(
   const profileBlock = buildPersonalizedProfileBlock(profile);
   const resumeJdBlock = buildResumeAndJdBlock(profile);
   const teleprompterBlock = buildTeleprompterInstruction(currentSetup.teleprompterMode);
+  const directTechNote =
+    !hasScreenGuidelines && !isBehavioralQ
+      ? "Answer the technical question directly. Do not open with a self-introduction, STAR story, or unrelated company/role narrative."
+      : "";
 
   if (hasScreenGuidelines) {
     return [
@@ -414,6 +517,7 @@ export function buildTurnPrompt(
   return [
     `Question:\n${screenEnriched}`,
     template,
+    directTechNote,
     profileBlock,
     resumeJdBlock,
     teleprompterBlock,

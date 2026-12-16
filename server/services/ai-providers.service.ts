@@ -86,6 +86,7 @@ export function getServerFallbackGeminiKey(): string {
 export interface ProviderWindowSeedState {
   chatId: string;
   setup: PromptSetupSnapshot;
+  interviewSetupSeeded: boolean;
   seededAt: number;
 }
 
@@ -374,12 +375,16 @@ export function markProviderWindowSeeded(
   sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
   providerKey: ProviderId,
   chatId: string,
-  setup: PromptSetupSnapshot
+  setup: PromptSetupSnapshot,
+  interviewSetupSeeded = true
 ): void {
   const session = getOrCreateSession(sessionKey);
+  const prev = session.providerWindowSeeds.get(providerKey);
+  const sameChat = Boolean(prev && prev.chatId === chatId);
   session.providerWindowSeeds.set(providerKey, {
     chatId,
     setup,
+    interviewSetupSeeded: interviewSetupSeeded || Boolean(sameChat && prev?.interviewSetupSeeded),
     seededAt: Date.now()
   });
 }
@@ -2952,7 +2957,13 @@ export async function executeBrowserBridgeTurn(
   signal?: AbortSignal,
   requestedBrowser?: BrowserId,
   sessionKey: string = DEFAULT_BRIDGE_SESSION_KEY,
-  options: { startFreshChat?: boolean; forceNewTab?: boolean; firstTokenTimeoutMs?: number } = {}
+  options: {
+    startFreshChat?: boolean;
+    forceNewTab?: boolean;
+    requireCleanThread?: boolean;
+    firstTokenTimeoutMs?: number;
+    onSeedInvalidated?: (imageUploaded: boolean) => Promise<string> | string;
+  } = {}
 ): Promise<string> {
   if (signal?.aborted) {
     throw new BridgeGateError("Request cancelled.");
@@ -2960,6 +2971,7 @@ export async function executeBrowserBridgeTurn(
   const provider = PROVIDER_CATALOG[providerKey];
   const selectors = PROVIDER_SELECTORS[providerKey];
   const session = getOrCreateSession(sessionKey);
+  const hadSeedBeforePage = session.providerWindowSeeds.has(providerKey);
   const assistant = await getProviderPage(providerKey, requestedBrowser, session.key, {
     startFreshChat: options.startFreshChat,
     forceNewTab: options.forceNewTab,
@@ -2969,6 +2981,24 @@ export async function executeBrowserBridgeTurn(
   if (signal?.aborted) {
     throw new BridgeGateError("Request cancelled.");
   }
+
+  // If this chat is unseeded (`requireCleanThread`) and a reused browser tab already contains
+  // prior responses (e.g. from CDP/default-profile or an older session), reset to a fresh chat first
+  // so old unrelated answers/memory never bleed into Turn 1.
+  if (options.requireCleanThread && !options.startFreshChat && !options.forceNewTab) {
+    const existingResponses = await assistant
+      .evaluate((sel) => document.querySelectorAll(sel).length, selectors.response)
+      .catch(() => 0);
+    if (existingResponses > 0) {
+      session.providerWindowSeeds.delete(providerKey);
+      session.pageReadyAt.delete(providerKey);
+      await raceWithAbort(startFreshProviderChat(assistant, providerKey), signal);
+      await raceWithAbort(prepareProviderPageReady(assistant, providerKey, session), signal);
+    }
+  }
+
+  const lostSeedDuringGetPage =
+    hadSeedBeforePage && !session.providerWindowSeeds.has(providerKey);
 
   // Re-evaluate freshness AFTER getProviderPage returns (in case prewarm finished right ahead of us in switchLock).
   const wasFreshlyWarmed =
@@ -3002,10 +3032,15 @@ export async function executeBrowserBridgeTurn(
     );
   }
 
-  let effectiveQuestion = questionText;
+  let effectiveQuestion =
+    lostSeedDuringGetPage && options.onSeedInvalidated
+      ? await options.onSeedInvalidated(false)
+      : questionText;
   if (imageAttachments.length > 0) {
     const uploaded = await tryUploadAttachmentsInBrowser(assistant, providerKey, imageAttachments);
-    if (buildOcrQuestionFn) {
+    if (lostSeedDuringGetPage && options.onSeedInvalidated) {
+      effectiveQuestion = await options.onSeedInvalidated(uploaded);
+    } else if (buildOcrQuestionFn) {
       effectiveQuestion = await buildOcrQuestionFn(uploaded);
     }
   }

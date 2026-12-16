@@ -188,7 +188,13 @@ export async function homeAssistantChatController(req: Request, res: Response): 
           abortController.signal,
           "chrome",
           sessionKey,
-          { startFreshChat, forceNewTab: step.forceNewTab, firstTokenTimeoutMs }
+          {
+            startFreshChat,
+            forceNewTab: step.forceNewTab,
+            firstTokenTimeoutMs,
+            onSeedInvalidated: () =>
+              buildHomeAssistantPrompt(rawMessages, { windowSeeded: false }).prompt
+          }
         );
         markProviderWindowSeeded(sessionKey, candKey, homeChatKey, buildPromptSetupSnapshot({ interviewMode: false }));
         const cleanLastText = sanitizeHomeAssistantText(lastText);

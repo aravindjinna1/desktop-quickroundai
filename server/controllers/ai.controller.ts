@@ -8,6 +8,7 @@ import {
   buildPromptSetupSnapshot,
   buildQuickRoundIdentityResponse,
   composeScreenImageAndOcrPrompt,
+  didTurnApplyInterviewSetup,
   formatTextAttachmentsBlock,
   getFallbackProviderOrder,
   isDirectIdentityQuestion,
@@ -67,27 +68,43 @@ function createProviderPromptBuilders(
 ) {
   const cachedOcrPrompts = new Map<string, string>();
 
-  const getStrategyForProvider = (candKey: ProviderId, directApiMode: boolean) => {
-    if (directApiMode) {
-      return { windowSeeded: false, previousSetup: null as PromptSetupSnapshot | null, startFreshChat: false };
+  const getStrategyForProvider = (
+    candKey: ProviderId,
+    directApiMode: boolean,
+    forceUnseeded = false
+  ) => {
+    if (directApiMode || forceUnseeded) {
+      return {
+        windowSeeded: false,
+        previousInterviewSetupSeeded: false,
+        previousSetup: null as PromptSetupSnapshot | null,
+        startFreshChat: false
+      };
     }
     const seed = getProviderWindowSeedState(sessionKey, candKey);
     const windowSeeded = Boolean(seed && seed.chatId === activeChatId);
     const startFreshChat = Boolean(seed && seed.chatId !== activeChatId);
     return {
       windowSeeded,
+      previousInterviewSetupSeeded: windowSeeded ? Boolean(seed?.interviewSetupSeeded) : false,
       previousSetup: windowSeeded ? seed!.setup : null,
       startFreshChat
     };
   };
 
-  const buildVisionPrompt = (candKey: ProviderId, directApiMode: boolean) => {
-    const strategy = getStrategyForProvider(candKey, directApiMode);
+  const buildVisionPrompt = (
+    candKey: ProviderId,
+    directApiMode: boolean,
+    forceUnseeded = false
+  ) => {
+    const strategy = getStrategyForProvider(candKey, directApiMode, forceUnseeded);
     return {
       ...strategy,
+      appliedInterviewSetup: didTurnApplyInterviewSetup(basePromptWithFiles, promptOptions),
       prompt: buildFinalPrompt(basePromptWithFiles, {
         ...promptOptions,
         windowSeeded: strategy.windowSeeded,
+        previousInterviewSetupSeeded: strategy.previousInterviewSetupSeeded,
         previousSetup: strategy.previousSetup
       })
     };
@@ -96,10 +113,11 @@ function createProviderPromptBuilders(
   const getQuestionWithOcrForProvider = async (
     candKey: ProviderId,
     directApiMode: boolean,
-    imageUploaded = false
+    imageUploaded = false,
+    forceUnseeded = false
   ): Promise<string> => {
-    const strategy = getStrategyForProvider(candKey, directApiMode);
-    const cacheKey = `${candKey}:${directApiMode ? "api" : "bridge"}:${strategy.windowSeeded ? "seeded" : "full"}:${imageUploaded ? "img" : "ocr"}`;
+    const strategy = getStrategyForProvider(candKey, directApiMode, forceUnseeded);
+    const cacheKey = `${candKey}:${directApiMode ? "api" : "bridge"}:${strategy.windowSeeded ? "seeded" : "full"}:${strategy.previousInterviewSetupSeeded ? "iv" : "raw"}:${imageUploaded ? "img" : "ocr"}`;
     const cached = cachedOcrPrompts.get(cacheKey);
     if (cached !== undefined) return cached;
     const extractedText = await eagerOcrPromise;
@@ -115,6 +133,7 @@ function createProviderPromptBuilders(
     const built = buildFinalPrompt(combinedRaw, {
       ...promptOptions,
       windowSeeded: strategy.windowSeeded,
+      previousInterviewSetupSeeded: strategy.previousInterviewSetupSeeded,
       previousSetup: strategy.previousSetup
     });
     cachedOcrPrompts.set(cacheKey, built);
@@ -642,7 +661,12 @@ export async function chatStreamController(req: Request, res: Response): Promise
         );
       }
       try {
-        const { prompt: promptForCand, startFreshChat } = buildVisionPrompt(candKey, false);
+        const {
+          prompt: promptForCand,
+          startFreshChat,
+          windowSeeded: candWindowSeeded,
+          appliedInterviewSetup
+        } = buildVisionPrompt(candKey, false, step.forceNewTab);
         const isLastAttempt = i === attemptPlan.length - 1;
         const firstTokenTimeoutMs = isLastAttempt
           ? cloudMode
@@ -656,17 +680,29 @@ export async function chatStreamController(req: Request, res: Response): Promise
           promptForCand,
           res,
           imageAttachments,
-          (imageUploaded) => getQuestionWithOcrForProvider(candKey, false, imageUploaded),
+          (imageUploaded) =>
+            getQuestionWithOcrForProvider(candKey, false, imageUploaded, step.forceNewTab),
           abortController.signal,
           requestedBrowser,
           sessionKey,
           {
             startFreshChat: step.forceNewTab ? false : startFreshChat,
             forceNewTab: step.forceNewTab,
-            firstTokenTimeoutMs
+            requireCleanThread: !candWindowSeeded,
+            firstTokenTimeoutMs,
+            onSeedInvalidated: (imageUploaded) =>
+              imageAttachments.length > 0
+                ? getQuestionWithOcrForProvider(candKey, false, imageUploaded, true)
+                : buildVisionPrompt(candKey, false, true).prompt
           }
         );
-        markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);
+        markProviderWindowSeeded(
+          sessionKey,
+          candKey,
+          activeChatId,
+          currentSetup,
+          imageAttachments.length > 0 || appliedInterviewSetup
+        );
         const cleanLastText = sanitizeAssistantIdentityText(lastText);
         await appendChatMessageRepo({
           userId: req.user!.userId,
@@ -952,23 +988,40 @@ export async function chatNonStreamController(req: Request, res: Response): Prom
             ? 9000
             : 11000;
         try {
-          const { prompt: promptForCand, startFreshChat } = buildVisionPrompt(candKey, false);
+          const {
+            prompt: promptForCand,
+            startFreshChat,
+            windowSeeded: candWindowSeeded,
+            appliedInterviewSetup
+          } = buildVisionPrompt(candKey, false, step.forceNewTab);
           fullAnswer = await executeBrowserBridgeTurn(
             candKey,
             promptForCand,
             mockRes,
             imageAttachments,
-            (imageUploaded) => getQuestionWithOcrForProvider(candKey, false, imageUploaded),
+            (imageUploaded) =>
+              getQuestionWithOcrForProvider(candKey, false, imageUploaded, step.forceNewTab),
             undefined,
             requestedBrowser,
             sessionKey,
             {
               startFreshChat: step.forceNewTab ? false : startFreshChat,
               forceNewTab: step.forceNewTab,
-              firstTokenTimeoutMs
+              requireCleanThread: !candWindowSeeded,
+              firstTokenTimeoutMs,
+              onSeedInvalidated: (imageUploaded) =>
+                imageAttachments.length > 0
+                  ? getQuestionWithOcrForProvider(candKey, false, imageUploaded, true)
+                  : buildVisionPrompt(candKey, false, true).prompt
             }
           );
-          markProviderWindowSeeded(sessionKey, candKey, activeChatId, currentSetup);
+          markProviderWindowSeeded(
+            sessionKey,
+            candKey,
+            activeChatId,
+            currentSetup,
+            imageAttachments.length > 0 || appliedInterviewSetup
+          );
           lastErr = null;
           break;
         } catch (err) {
