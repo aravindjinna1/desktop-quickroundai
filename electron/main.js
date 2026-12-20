@@ -83,6 +83,7 @@ const {
 const {
   initializeDesktopUpdater,
   getUpdaterState,
+  installDownloadedUpdate,
   disposeDesktopUpdater
 } = require("./updater");
 const {
@@ -1701,6 +1702,14 @@ ipcMain.handle("ai-bridge:get-app-info", () => ({
   platform: process.platform,
   updater: getUpdaterState()
 }));
+
+ipcMain.handle("ai-bridge:install-desktop-update", (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win !== mainWin || !isTrustedAppUrl(event.sender.getURL(), runtimeConfig)) {
+    return { ok: false, reason: "untrusted-sender" };
+  }
+  return installDownloadedUpdate();
+});
 
 ipcMain.handle("ai-bridge:retry-remote-load", async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) || mainWin;

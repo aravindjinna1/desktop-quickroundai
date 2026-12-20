@@ -1,4 +1,3 @@
-const fs = require("node:path");
 const path = require("node:path");
 const fsModule = require("node:fs");
 const { spawnSync } = require("node:child_process");
@@ -18,7 +17,10 @@ function runStep(label, command, args, env, cwd = ROOT_DIR) {
     cwd,
     env,
     stdio: "inherit",
-    shell: process.platform === "win32"
+    // Only .cmd launchers need a shell on Windows. Running node.exe through
+    // cmd.exe breaks when its install path contains spaces (for example,
+    // C:\Program Files\nodejs\node.exe).
+    shell: process.platform === "win32" && /\.cmd$/i.test(command)
   });
 
   if (result.error) {

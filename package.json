@@ -1,7 +1,7 @@
 {
   "name": "quick-round-ai-desktop",
   "productName": "Quick Round AI",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Quick Round AI Desktop Companion with remote frontend sync and automatic GitHub Releases updates",
   "main": "electron/main.js",
   "engines": {
@@ -26,6 +26,8 @@
   },
   "devDependencies": {
     "@types/supertest": "^7.2.1",
+    "electron": "^28.3.3",
+    "electron-builder": "^26.18.0",
     "supertest": "^7.3.2",
     "vitest": "^5.1.0"
   },
@@ -169,8 +171,8 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "quick-round-ai",
-        "repo": "quick-round-ai",
+        "owner": "aravindjinna1",
+        "repo": "asleai-3",
         "releaseType": "release",
         "vPrefixedTagName": true
       }
@@ -199,6 +201,7 @@
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
+    "electron-updater": "^6.8.11",
     "express": "^4.19.2",
     "express-rate-limit": "^8.7.4",
     "firebase": "^13.4.0",

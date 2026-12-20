@@ -65,6 +65,9 @@ function reduceUpdaterState(state, event) {
         lastError: null
       };
 
+    case "installing":
+      return { ...prev, phase: "installing", installOnQuitArmed: true };
+
     case "update-available": {
       const nextVer = String(event.version || "").trim().replace(/^v/i, "");
       if (!nextVer || !isNewerVersion(nextVer, prev.currentVersion)) {

@@ -5,8 +5,7 @@ const { autoUpdater } = require("electron-updater");
 const {
   createUpdaterState,
   canStartUpdateCheck,
-  reduceUpdaterState,
-  shouldInterruptUserForUpdate
+  reduceUpdaterState
 } = require("./updater-policy");
 
 const INITIAL_CHECK_DELAY_MS = 5000;
@@ -71,6 +70,15 @@ function updateState(event) {
 
 function getUpdaterState() {
   return { ...updaterState };
+}
+
+function installDownloadedUpdate() {
+  if (!app.isPackaged || updaterState.phase !== "downloaded" || !updaterState.downloadedVersion) {
+    return { ok: false, reason: "no-downloaded-update" };
+  }
+  updateState({ type: "installing" });
+  autoUpdater.quitAndInstall(false, true);
+  return { ok: true };
 }
 
 async function checkForDesktopUpdates(reason = "scheduled") {
@@ -172,8 +180,6 @@ function initializeDesktopUpdater({
       { version: info?.version }
     );
     updateState({ type: "update-downloaded", version: info?.version });
-    // Guarantee non-disruptive commercial behavior: never force-restart mid-session.
-    void shouldInterruptUserForUpdate();
   });
 
   autoUpdater.on("error", (err) => {
@@ -212,5 +218,6 @@ module.exports = {
   initializeDesktopUpdater,
   checkForDesktopUpdates,
   getUpdaterState,
+  installDownloadedUpdate,
   disposeDesktopUpdater
 };

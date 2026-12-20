@@ -29,6 +29,7 @@ import type {
   ChatDetail,
   ChatSseEvent,
   ChatSummary,
+  DesktopUpdaterStatus,
   TemplateSettings
 } from "@/shared/types";
 import { isStrictAdminEmail } from "@/shared/admin";
@@ -131,6 +132,7 @@ export function WorkspaceShell() {
   const [cropModalImage, setCropModalImage] = useState<string | null>(null);
 
   const [isElectron, setIsElectron] = useState(false);
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdaterStatus | null>(null);
   const [opacity, setOpacity] = useState(DEFAULT_WORKSPACE_OPACITY);
   const [alwaysOnTop, setAlwaysOnTop] = useState(true);
   const [hideFromScreenShare, setHideFromScreenShare] = useState(true);
@@ -263,6 +265,13 @@ export function WorkspaceShell() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     setIsElectron(Boolean(window.aiBridgeDesktop?.isElectron));
+    const bridge = window.aiBridgeDesktop;
+    if (bridge?.isElectron && bridge.getAppInfo) {
+      void bridge.getAppInfo().then((info) => {
+        if (info.ok && info.updater) setDesktopUpdate(info.updater);
+      }).catch(() => {});
+    }
+    const unsubscribeUpdate = bridge?.onUpdateStatus?.((status) => setDesktopUpdate(status));
     try {
       const savedOpacity = window.localStorage.getItem(WORKSPACE_OPACITY_STORAGE_KEY);
       if (savedOpacity !== null) {
@@ -277,7 +286,10 @@ export function WorkspaceShell() {
       if (e.matches) setSidebarOpen(false);
     };
     mq.addEventListener("change", onMqChange);
-    return () => mq.removeEventListener("change", onMqChange);
+    return () => {
+      mq.removeEventListener("change", onMqChange);
+      unsubscribeUpdate?.();
+    };
   }, []);
 
   // Usage Timer Query (Free 30m w/ 3 pauses, or separate Pro/Premium active-AI timers stored in users DB)
@@ -1954,6 +1966,39 @@ export function WorkspaceShell() {
         settings.compactMode ? "compact-mode" : ""
       }`}
     >
+      {isElectron && desktopUpdate && !isStreaming && !isListening && !isReadingScreen &&
+        busyAiOpsCount === 0 && !timerSessionStarted &&
+        (desktopUpdate.phase === "checking" || desktopUpdate.phase === "available" || desktopUpdate.phase === "error" || desktopUpdate.phase === "downloading" || desktopUpdate.phase === "downloaded") && (
+          <div className="fixed right-4 top-4 z-[100] w-[min(360px,calc(100vw-2rem))] rounded-xl border border-white/15 bg-[#17151f]/95 p-4 text-sm shadow-2xl backdrop-blur-xl">
+            {desktopUpdate.phase === "checking" ? (
+              <div className="text-white/75">Checking for QuickRoundAI updates…</div>
+            ) : desktopUpdate.phase === "available" ? (
+              <div className="text-white/75">QuickRoundAI update available. Downloading in the background…</div>
+            ) : desktopUpdate.phase === "error" ? (
+              <div className="text-amber-200">Update check failed. QuickRoundAI will retry automatically.</div>
+            ) : desktopUpdate.phase === "downloading" ? (
+              <>
+                <div className="font-semibold text-white">Downloading QuickRoundAI update</div>
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                  <div className="h-full rounded-full bg-violet-400 transition-[width]" style={{ width: `${desktopUpdate.downloadPercent}%` }} />
+                </div>
+                <div className="mt-1 text-xs text-white/60">{desktopUpdate.downloadPercent}%</div>
+              </>
+            ) : (
+              <>
+                <div className="font-semibold text-white">A new QuickRoundAI update is ready!</div>
+                <div className="mt-3 flex justify-end gap-2">
+                  <button type="button" className="rounded-lg px-3 py-2 text-xs text-white/70 hover:bg-white/10" onClick={() => setDesktopUpdate(null)}>Later</button>
+                  {window.aiBridgeDesktop?.installDesktopUpdate ? (
+                    <button type="button" className="rounded-lg bg-violet-500 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-400" onClick={() => void window.aiBridgeDesktop?.installDesktopUpdate?.()}>Restart Now</button>
+                  ) : (
+                    <span className="self-center text-xs text-white/60">Close the app to install the update.</span>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}

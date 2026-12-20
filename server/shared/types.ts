@@ -312,6 +312,7 @@ export interface DesktopBridgeApi {
     platform: string;
     updater?: DesktopUpdaterStatus;
   }>;
+  installDesktopUpdate?: () => Promise<{ ok: boolean; reason?: string }>;
   retryRemoteLoad?: () => Promise<{ ok: boolean }>;
   setActivityState?: (state: DesktopActivityState) => Promise<{ ok: boolean; busy: boolean }>;
   setOpacity?: (val: number) => Promise<{ ok: boolean; opacity: number; applied?: boolean }>;

@@ -9,8 +9,8 @@
   "backendOrigins": [
     "https://quickroundai.onrender.com"
   ],
-  "githubOwner": "quick-round-ai",
-  "githubRepo": "quick-round-ai",
+  "githubOwner": "aravindjinna1",
+  "githubRepo": "asleai-3",
   "updateChannel": "latest",
   "updateCheckIntervalMs": 14400000,
   "frontendCheckIntervalMs": 300000

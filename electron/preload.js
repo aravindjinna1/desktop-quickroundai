@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld("aiBridgeDesktop", {
   captureScreenImage: () => ipcRenderer.invoke("ai-bridge:capture-screen-image"),
   getListenCapabilities: () => ipcRenderer.invoke("ai-bridge:get-listen-capabilities"),
   getAppInfo: () => ipcRenderer.invoke("ai-bridge:get-app-info"),
+  installDesktopUpdate: () => ipcRenderer.invoke("ai-bridge:install-desktop-update"),
   retryRemoteLoad: () => ipcRenderer.invoke("ai-bridge:retry-remote-load"),
   setActivityState: (state) => ipcRenderer.invoke("ai-bridge:set-activity-state", state),
   setOpacity: (val) => ipcRenderer.invoke("ai-bridge:set-opacity", val),
