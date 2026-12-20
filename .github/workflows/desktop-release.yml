@@ -54,8 +54,21 @@ jobs:
         shell: bash
         run: npm run build
 
-      - name: Package Windows NSIS installer & publish to GitHub Releases
+      - name: Build Windows NSIS installer and update metadata
+        shell: bash
+        run: npx electron-builder --win nsis --publish never
+
+      - name: Publish installer and update metadata to GitHub Releases
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win nsis --publish always
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          installer="dist-electron/QuickRoundAI-Setup-${version}.exe"
+          blockmap="${installer}.blockmap"
+          metadata="dist-electron/latest.yml"
+          test -f "$installer"
+          test -f "$blockmap"
+          test -f "$metadata"
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" "$installer" "$blockmap" "$metadata"

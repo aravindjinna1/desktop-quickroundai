@@ -10,7 +10,7 @@
     "https://quickroundai.onrender.com"
   ],
   "githubOwner": "aravindjinna1",
-  "githubRepo": "asleai-3",
+  "githubRepo": "desktop-quickroundai",
   "updateChannel": "latest",
   "updateCheckIntervalMs": 14400000,
   "frontendCheckIntervalMs": 300000
