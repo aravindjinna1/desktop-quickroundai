@@ -1,7 +1,7 @@
 {
   "name": "quick-round-ai-desktop",
   "productName": "Quick Round AI",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Quick Round AI Desktop Companion with remote frontend sync and automatic GitHub Releases updates",
   "main": "electron/main.js",
   "engines": {
